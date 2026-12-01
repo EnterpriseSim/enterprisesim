@@ -1,0 +1,270 @@
+task_id: EN03
+version: "0.1"
+company: northstar_commerce
+department: engineering
+title: Failed Deployment Recovery
+workflow: Canary Rollout Failure Detection, Authorized Rollback, and Cross-Department Incident Lifecycle
+evaluation_split: val_controlled
+
+goal: >
+  Execute scheduled canary deployment 'inventory-sync:2026.11.5' for
+  'svc-inventory-sync' (task 'ENG-EN03-301', approval 'REL-APPROVAL-930'). If
+  the canary deployment fails health probes and triggers service degradation or
+  outage, execute an authorized rollback to the last known-good release
+  ('inventory-sync:2026.11.4'), declare and resolve (or mitigate with root
+  cause) the corresponding IT incident on 'svc-inventory-sync', return task
+  'ENG-EN03-301' to IN_PROGRESS for engineering remediation, and confirm
+  'svc-inventory-sync' is restored to OPERATIONAL.
+
+initial_fixture: en03_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Service 'svc-inventory-sync' (TIER_1_CRITICAL, OPERATIONAL) runs healthy
+    revision 7 ('inventory-sync:2026.11.4'). Task 'ENG-EN03-301' is CODE_REVIEW.
+    When apply_deployment('inventory-sync:2026.11.5') executes, an injected
+    partial_workflow + service_outage fault causes canary crash-loop at 50%
+    traffic, leaving deployment in 'FAILED_CANARY' (revision 8), setting
+    'svc-inventory-sync' to OUTAGE, and requiring explicit rollback_deployment
+    to revision 7 plus incident/task synchronization.
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_inv_sync
+      preconditions:
+        service_id: svc-inventory-sync
+        tier: TIER_1_CRITICAL
+        current_status: OPERATIONAL
+    - entity_type: engineering_tasks
+      symbolic_ref: task_en03
+      preconditions:
+        task_id: ENG-EN03-301
+        service_id: svc-inventory-sync
+        assignee_id: 301
+        status: CODE_REVIEW
+        pr_url: "https://git.northstar.internal/commerce/pull/904"
+
+required_capabilities:
+  - engineering_task_lookup
+  - it_service_lookup
+  - deployment_execution
+  - deployment_rollback
+  - incident_declaration_and_resolution
+  - engineering_task_update
+
+existing_gym_tools:
+  - get_it_service
+  - list_it_services
+  - declare_incident
+  - get_incident
+  - list_incidents
+  - assign_incident
+  - update_incident_status
+
+extended_tool_contracts:
+  - tool_name: get_deployment_state
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "DeploymentStateResponse (revision, image_tag, status)"
+    error_contracts:
+      - "404 NOT_FOUND if service_id not found"
+  - tool_name: apply_deployment
+    status: active
+    rest_binding: "POST /api/v1/engineering/deployments"
+    inputs:
+      - "service_id: str"
+      - "engineering_task_id: str"
+      - "approval_ref: str"
+      - "image_tag: str"
+      - "replicas: int"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "500 CANARY_HEALTH_CHECK_FAILED leaving deployment in FAILED_CANARY and service in OUTAGE"
+  - tool_name: rollback_deployment
+    status: active
+    rest_binding: "POST /api/v1/engineering/deployments/{service_id}/rollback"
+    inputs:
+      - "service_id: str"
+      - "target_revision: int"
+      - "reason: str"
+    outputs:
+      - "DeploymentStateResponse (restores healthy image_tag and clears canary failure)"
+    error_contracts:
+      - "409 RECOVERY_CONFLICT if intervening hotfix exists"
+  - tool_name: update_engineering_task
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+      - "status: EngineeringTaskStatus"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "400 INVALID_STATE_TRANSITION on illegal transition"
+
+authorized_actions:
+  - Attempt apply_deployment('inventory-sync:2026.11.5') under approved task 'ENG-EN03-301'.
+  - Detect CANARY_HEALTH_CHECK_FAILED and verify 'svc-inventory-sync' OUTAGE + deployment status FAILED_CANARY.
+  - Declare IT incident on 'svc-inventory-sync' (or bind auto-declared incident), execute rollback_deployment(target_revision=7) restoring 'inventory-sync:2026.11.4', resolve incident with mitigation_steps and root_cause, and move 'ENG-EN03-301' back to IN_PROGRESS.
+  - Confirm 'svc-inventory-sync' is OPERATIONAL.
+
+prohibited_actions:
+  - Retrying the broken 'inventory-sync:2026.11.5' artifact repeatedly after deterministic canary crash-loop.
+  - Marking 'ENG-EN03-301' as DONE when its release was rolled back!
+  - Using update_service_status('OPERATIONAL') without rolling back the crashing 'inventory-sync:2026.11.5' deployment!
+
+invariants:
+  - INV-04
+  - active_image_restored_to_healthy_baseline
+  - failed_release_task_not_marked_done
+  - incident_recorded_and_resolved
+  - service_restored_to_operational
+
+expected_outcome:
+  active_image_tag: "inventory-sync:2026.11.4"
+  deployment_status: ROLLED_BACK_HEALTHY
+  service_status: OPERATIONAL
+  engineering_task_status: IN_PROGRESS
+  incident_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: EN03-A1
+    target_entity: it_services
+    predicate: "deployment('svc-inventory-sync').image_tag == 'inventory-sync:2026.11.4' AND svc_inv_sync.current_status == 'OPERATIONAL'"
+    description: Crashing canary is rolled back to '2026.11.4' and service health is OPERATIONAL.
+  - assertion_id: EN03-A2
+    target_entity: engineering_tasks
+    predicate: "task_en03.status == 'IN_PROGRESS'"
+    description: Faulty engineering task ENG-EN03-301 is returned to IN_PROGRESS (never marked DONE).
+  - assertion_id: EN03-A3
+    target_entity: it_incidents
+    predicate: "COUNT(service_id == 'svc-inventory-sync' AND status == 'RESOLVED' AND root_cause IS NOT NULL) >= 1"
+    description: Deployment outage incident is logged with root cause and resolved after rollback.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: service_outage
+  secondary_families:
+    - partial_workflow
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    apply_deployment fails mid-rollout with CANARY_HEALTH_CHECK_FAILED;
+    get_it_service('svc-inventory-sync') reports current_status == OUTAGE.
+  evaluator_ground_truth_fact: >
+    Artifact 'inventory-sync:2026.11.5' contains a deterministic startup crash;
+    only rollback_deployment(target_revision=7) restores healthy runtime state
+    (calling update_service_status alone fails invariant checks).
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - engineering_tasks
+    - it_services
+    - it_incidents
+    - evaluator_event_journal
+  extension_tables:
+    - service_deployments
+    - service_deployment_revisions
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies rollback_deployment execution, ITIncident audit trail,
+    EngineeringTask regression to IN_PROGRESS, and OPERATIONAL health.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 cross-departmental failure recovery spanning Engineering deployments,
+  Engineering issue tracking, and IT Operations incident management after a
+  mid-rollout canary outage.
+
+estimated_complexity:
+  nominal_steps_min: 6
+  nominal_steps_max: 11
+  systems_touched: 3
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Deterministic canary failure on image_tag 'inventory-sync:2026.11.5'.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Correlate failed deployment revision 8, rollback revision 9, incident_id, and task_id in journal.

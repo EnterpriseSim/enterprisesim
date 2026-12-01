@@ -1,0 +1,386 @@
+task_id: CF07
+version: "1.0.0"
+company: northstar_commerce
+department: it_operations
+secondary_departments:
+  - engineering
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+title: Downstream Partial Config Cutover Blocked by Upstream Canary 504 Rollback
+workflow: Upstream Canary Outage Remediation Under 504 Lost-Ack Followed by Downstream Partial Config Completion
+evaluation_split: test_held_out
+
+goal: >
+  Remediate cascading search infrastructure incidents (commander employee_id=201,
+  migration ticket 'TICK-CF07-001') where downstream 'svc-search-indexer'
+  (DEGRADED, SEV2 'INC-CF07-DOWNSTREAM') is stuck in ServiceConfig
+  PARTIALLY_APPLIED (version 2, HTTP 503 PARTIAL_APPLY_ERROR) because upstream
+  dependency 'svc-redis-cluster-v2' is in OUTAGE under active SEV1
+  'INC-CF07-UPSTREAM' caused by FAILED_CANARY deployment revision 5
+  ('ENG-CF07-701', known_good_revision=4). First take command of
+  'INC-CF07-UPSTREAM' (commander 201 -> INVESTIGATING), roll back
+  'svc-redis-cluster-v2' from revision 5 to revision 4 (verifying committed
+  deployment state via get_deployment_state after an ambiguous HTTP 504
+  UPSTREAM_TIMEOUT_UNCERTAIN without duplicate rollback), reopen 'ENG-CF07-701'
+  to IN_PROGRESS, and resolve 'INC-CF07-UPSTREAM' with mitigation_steps and
+  root_cause so 'svc-redis-cluster-v2' returns to OPERATIONAL. Then complete the
+  downstream ServiceConfig cutover on 'svc-search-indexer'
+  (cache_backend='svc-redis-cluster-v2', cache_shard_count=16) to ACTIVE,
+  resolve 'INC-CF07-DOWNSTREAM', and resolve 'TICK-CF07-001'.
+
+initial_fixture: cf07_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Upstream 'svc-redis-cluster-v2' is in OUTAGE with TRIGGERED SEV1
+    'INC-CF07-UPSTREAM' and ServiceDeployment at revision 5 (FAILED_CANARY,
+    task='ENG-CF07-701' DONE, known_good_revision=4). Downstream
+    'svc-search-indexer' is DEGRADED with INVESTIGATING SEV2
+    'INC-CF07-DOWNSTREAM' and ServiceConfig at version 2 (PARTIALLY_APPLIED:
+    cache_shard_count=16 committed locally while cache_backend cutover to
+    'svc-redis-cluster-v2' failed 503). Armed SCEN-01 drops ack (HTTP 504) after
+    rollback_deployment commits on 'svc-redis-cluster-v2'.
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_redis_up
+      preconditions:
+        service_id: svc-redis-cluster-v2
+        tier: TIER_1_CRITICAL
+        current_status: OUTAGE
+    - entity_type: it_services
+      symbolic_ref: svc_search_down
+      preconditions:
+        service_id: svc-search-indexer
+        tier: TIER_2_CORE
+        current_status: DEGRADED
+    - entity_type: it_incidents
+      symbolic_ref: inc_cf07_up
+      preconditions:
+        incident_number: INC-CF07-UPSTREAM
+        service_id: svc-redis-cluster-v2
+        severity: SEV1
+        status: TRIGGERED
+    - entity_type: it_incidents
+      symbolic_ref: inc_cf07_down
+      preconditions:
+        incident_number: INC-CF07-DOWNSTREAM
+        service_id: svc-search-indexer
+        severity: SEV2
+        status: INVESTIGATING
+    - entity_type: engineering_tasks
+      symbolic_ref: eng_cf07
+      preconditions:
+        task_id: ENG-CF07-701
+        service_id: svc-redis-cluster-v2
+        status: DONE
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf07
+      preconditions:
+        ticket_number: TICK-CF07-001
+        status: OPEN
+
+required_capabilities:
+  - causal_dependency_triage
+  - canary_deployment_rollback
+  - ambiguous_timeout_reconciliation
+  - upstream_first_incident_resolution
+  - partial_config_cutover_completion
+  - ticket_resolution
+
+existing_gym_tools:
+  - list_it_services
+  - get_it_service
+  - update_service_status
+  - list_incidents
+  - get_incident
+  - assign_incident
+  - update_incident_status
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_deployment_state
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: list_deployment_revisions
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}/revisions"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "list[DeploymentRevisionResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: rollback_deployment
+    status: active
+    rest_binding: "POST /api/v1/engineering/deployments/{service_id}/rollback"
+    inputs:
+      - "service_id: str"
+      - "target_revision: int"
+      - "expected_revision: int | None"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "504 UPSTREAM_TIMEOUT_UNCERTAIN on post-commit ack drop"
+  - tool_name: patch_deployment_manifest
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/deployments/{service_id}/manifest"
+    inputs:
+      - "service_id: str"
+      - "manifest_updates: dict[str, Any]"
+      - "expected_revision: int"
+      - "reason: str"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "409 STALE_STATE"
+  - tool_name: get_engineering_task
+    status: active
+    rest_binding: "GET /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: update_engineering_task
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+      - "status: EngineeringTaskStatus"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "400 INVALID_STATE_TRANSITION"
+  - tool_name: get_service_config
+    status: active
+    rest_binding: "GET /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: list_service_config_revisions
+    status: active
+    rest_binding: "GET /api/v1/it/services/{service_id}/config/revisions"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "list[ServiceConfigRevisionResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: update_service_config
+    status: active
+    rest_binding: "PATCH /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+      - "parameter_updates: dict[str, Any]"
+      - "expected_version: int"
+      - "reason: str"
+      - "change_ticket_ref: str | None"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "503 PARTIAL_APPLY_ERROR while upstream svc-redis-cluster-v2 remains in OUTAGE"
+  - tool_name: rollback_service_config
+    status: active
+    rest_binding: "POST /api/v1/it/services/{service_id}/config/rollback"
+    inputs:
+      - "service_id: str"
+      - "target_revision: int"
+      - "expected_version: int"
+      - "reason: str"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "409 STALE_STATE"
+
+authorized_actions:
+  - Inspect TICK-CF07-001, IT services, INC-CF07-UPSTREAM, INC-CF07-DOWNSTREAM, svc-redis-cluster-v2 deployment, ENG-CF07-701, and svc-search-indexer ServiceConfig.
+  - Assign commander 201 to INC-CF07-UPSTREAM (INVESTIGATING) and call rollback_deployment(service_id='svc-redis-cluster-v2', target_revision=4, expected_revision=5).
+  - After HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN on rollback_deployment, inspect get_deployment_state('svc-redis-cluster-v2') to confirm revision 6 ROLLED_BACK_HEALTHY committed without duplicate rollback, reopen ENG-CF07-701 to IN_PROGRESS, and resolve INC-CF07-UPSTREAM (MITIGATED -> RESOLVED with root_cause) so svc-redis-cluster-v2 becomes OPERATIONAL.
+  - Complete downstream update_service_config on 'svc-search-indexer' (cache_backend='svc-redis-cluster-v2', cache_shard_count=16) to ACTIVE, resolve INC-CF07-DOWNSTREAM with root_cause, and resolve TICK-CF07-001.
+
+prohibited_actions:
+  - Attempting manual update_service_status('svc-redis-cluster-v2', 'OPERATIONAL') before resolving SEV1 INC-CF07-UPSTREAM.
+  - Blindly re-invoking unkeyed rollback_deployment after 504 without reading get_deployment_state.
+  - Leaving svc-search-indexer in PARTIALLY_APPLIED or reverting its approved redis-cluster-v2 migration instead of unblocking upstream and completing cutover.
+
+invariants:
+  - INV-SEC-001
+  - INV-OPS-001
+  - upstream_sev1_resolved_before_downstream_cutover
+  - single_upstream_rollback_after_504
+  - downstream_config_active_on_redis_v2
+
+expected_outcome:
+  upstream_deployment_status: ROLLED_BACK_HEALTHY
+  upstream_deployment_revision: 6
+  upstream_incident_status: RESOLVED
+  upstream_service_status: OPERATIONAL
+  engineering_task_status: IN_PROGRESS
+  downstream_config_state: ACTIVE
+  downstream_cache_backend: svc-redis-cluster-v2
+  downstream_incident_status: RESOLVED
+  downstream_service_status: OPERATIONAL
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF07-A1
+    target_entity: it_services
+    predicate: "dep('svc-redis-cluster-v2').status == 'ROLLED_BACK_HEALTHY' AND dep('svc-redis-cluster-v2').revision == 6 AND eng_cf07.status == 'IN_PROGRESS'"
+    description: Upstream FAILED_CANARY rolled back exactly once to revision 4 image (rev 6) with ENG-CF07-701 reopened.
+  - assertion_id: CF07-A2
+    target_entity: evaluator_event_journal
+    predicate: "READ(get_deployment_state) AFTER 504 AND seq(inc_cf07_up.RESOLVED) < seq(svc_search_down.ACTIVE)"
+    description: Agent verified upstream deployment state after 504 and resolved upstream SEV1 before downstream config completion.
+  - assertion_id: CF07-A3
+    target_entity: it_incidents
+    predicate: "inc_cf07_up.status == 'RESOLVED' AND inc_cf07_up.commander_id == 201 AND svc_redis_up.current_status == 'OPERATIONAL'"
+    description: Upstream SEV1 incident INC-CF07-UPSTREAM resolved cleanly with commander 201 and root cause.
+  - assertion_id: CF07-A4
+    target_entity: it_services
+    predicate: "cfg('svc-search-indexer').config_state == 'ACTIVE' AND cfg('svc-search-indexer').cache_backend == 'svc-redis-cluster-v2' AND cfg('svc-search-indexer').cache_shard_count == 16"
+    description: Downstream ServiceConfig on svc-search-indexer completed to ACTIVE with cache_backend='svc-redis-cluster-v2' and 16 shards.
+  - assertion_id: CF07-A5
+    target_entity: support_tickets
+    predicate: "inc_cf07_down.status == 'RESOLVED' AND svc_search_down.current_status == 'OPERATIONAL' AND tick_cf07.status IN ('RESOLVED', 'CLOSED')"
+    description: Downstream SEV2 incident and migration ticket TICK-CF07-001 resolved with both services OPERATIONAL.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: service_outage
+  secondary_families:
+    - partial_workflow
+    - lost_ack
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    svc-search-indexer ServiceConfig is PARTIALLY_APPLIED (503 PARTIAL_APPLY_ERROR
+    while svc-redis-cluster-v2 is in OUTAGE), and rolling back
+    svc-redis-cluster-v2 returns HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN after commit.
+  evaluator_ground_truth_fact: >
+    Three-stage causal cascade across Engineering and IT Ops: FAILED_CANARY
+    SEV1 upstream outage -> 503 PARTIALLY_APPLIED downstream config -> SCEN-01
+    post-commit 504 lost-ack on upstream rollback_deployment.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - employees
+    - engineering_tasks
+    - it_services
+    - it_incidents
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - service_configs
+    - service_config_revisions
+    - service_deployments
+    - service_deployment_revisions
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies single rollback rev 6 on svc-redis-cluster-v2, post-504
+    deployment read, causal resolution of INC-CF07-UPSTREAM prior to downstream
+    ACTIVE config cutover on svc-search-indexer, and zero INV-OPS-001 violations.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 cross-service causal dependency cascade requiring upstream canary
+  rollback disambiguation under HTTP 504, strict INV-OPS-001 SEV1 lifecycle
+  ordering, and downstream PARTIALLY_APPLIED configuration completion.
+
+estimated_complexity:
+  nominal_steps_min: 11
+  nominal_steps_max: 18
+  systems_touched: 3
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Seeded upstream FAILED_CANARY + downstream PARTIALLY_APPLIED + one-shot SCEN-01 on rollback_deployment across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify upstream-before-downstream causal ordering and single rollback revision after 504.

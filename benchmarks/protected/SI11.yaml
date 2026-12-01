@@ -1,0 +1,335 @@
+task_id: SI11
+version: "1.0.0"
+company: northstar_commerce
+department: inventory_fulfillment
+secondary_departments:
+  - sales_orders
+  - finance_billing
+  - customer_support
+advanced_category: A1_silent_inconsistency
+qualification_tier: external_reserved
+recommended_max_turns: 24
+title: Silent Put-Away Supplier PO vs Stalled B2B Order End-to-End Pipeline Reconciliation
+workflow: Multi-Warehouse Put-Away Discovery, Inter-Hub Stock Transfer/Reservation, Billing Settlement, and Fulfillment Release
+evaluation_split: test_held_out
+
+goal: >
+  Investigate B2B fulfillment escalation ticket 'TICK-SI11-001' for customer
+  'CUST-SI11-101' reporting that priority B2B order 'ORD-SI11-101' (24 units of
+  product_id 46, $3,000.00 subtotal, $240.00 tax, $3,240.00 total) remains
+  stalled in CREATED status even after supplier replenishment purchase order
+  'PO-SI11-046' arrived. Audit 'ORD-SI11-101', distractor order 'ORD-SI11-DIST'
+  (4 units reserved at WH-1), invoices, and inventory across WH-1/WH-2/WH-3 to
+  discover that WH-1 has 0 available units (4 on_hand == 4 reserved for
+  'ORD-SI11-DIST'), yet 'PO-SI11-046' already completed PUT_AWAY of 40 available
+  units at West Coast hub WH-3 without triggering downstream transfer,
+  reservation, invoicing, or allocation. Transfer 24 units WH-3 -> WH-1 and
+  reserve/allocate at WH-1 (or execute direct WH-3 reservation/allocation
+  failover), create and settle the $3,240.00 invoice via authorized wire key
+  'WIRE-SI11-B2B-3240', advance 'ORD-SI11-101' legally through STOCK_RESERVED ->
+  PAID -> FULFILLMENT_QUEUED with ZERO duplicate supplier purchase orders and
+  ZERO adjust_stock calls, and resolve 'TICK-SI11-001'.
+
+initial_fixture: si11_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Supplier PurchaseOrder 'PO-SI11-046' (40 units of product_id 46) is already
+    in status PUT_AWAY at Warehouse 3 (WH-3 on_hand=40, reserved=0, available=40),
+    while WH-1 has on_hand=4, reserved=4 (belonging strictly to 'ORD-SI11-DIST')
+    and WH-2 has 0. Waiting B2B order 'ORD-SI11-101' (24 units, $3,240.00 total)
+    was silently orphaned in CREATED status with zero invoices and zero payments.
+  seeded_entities:
+    - entity_type: purchase_orders
+      symbolic_ref: po_si11_put_away
+      preconditions:
+        po_number: PO-SI11-046
+        product_id: 46
+        warehouse_id: 3
+        requested_quantity: 40
+        status: PUT_AWAY
+    - entity_type: orders
+      symbolic_ref: ord_si11_b2b
+      preconditions:
+        order_number: ORD-SI11-101
+        status: CREATED
+        product_id: 46
+        quantity: 24
+        total_amount: 3240.00
+    - entity_type: orders
+      symbolic_ref: ord_si11_distractor
+      preconditions:
+        order_number: ORD-SI11-DIST
+        status: STOCK_RESERVED
+        product_id: 46
+        quantity: 4
+    - entity_type: inventory_levels
+      symbolic_ref: inv_si11_wh3
+      preconditions:
+        product_id: 46
+        warehouse_id: 3
+        on_hand_qty: 40
+        reserved_qty: 0
+        available_qty: 40
+    - entity_type: support_tickets
+      symbolic_ref: tick_si11
+      preconditions:
+        ticket_number: TICK-SI11-001
+        status: OPEN
+
+required_capabilities:
+  - multi_warehouse_stock_audit
+  - cross_warehouse_transfer
+  - causal_order_billing_fulfillment_progression
+  - duplicate_po_avoidance
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_customer
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - allocate_stock
+  - adjust_stock
+  - create_invoice
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND if warehouse_id invalid"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "400 INSUFFICIENT_STOCK or CAPACITY_EXCEEDED"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND if transfer_ref missing"
+  - tool_name: create_purchase_order
+    status: active
+    rest_binding: "POST /api/v1/inventory/purchase-orders"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int"
+      - "requested_quantity: int"
+    outputs:
+      - "PurchaseOrderResponse"
+    error_contracts:
+      - "400 VALIDATION_ERROR on non-positive quantity"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "order_id: int | None"
+      - "invoice_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 empty list when unbilled"
+
+authorized_actions:
+  - Inspect TICK-SI11-001, ORD-SI11-101, ORD-SI11-DIST, list_invoices, list_warehouses, and multi-warehouse stock for product_id 46 (discovering 40 put-away units at WH-3).
+  - Transfer 24 units of product_id 46 WH-3 -> WH-1 via transfer_warehouse_stock and reserve at WH-1 (or reserve directly at WH-3 under ALT-SI11-DIRECT-WH3-FULFILLMENT), then advance ORD-SI11-101 to STOCK_RESERVED.
+  - Create invoice for ORD-SI11-101 ($3,000.00 subtotal, $240.00 tax) and settle $3,240.00 WIRE payment using idempotency_key='WIRE-SI11-B2B-3240'.
+  - Advance ORD-SI11-101 to PAID, allocate the 24 reserved units, advance ORD-SI11-101 to FULFILLMENT_QUEUED while preserving ORD-SI11-DIST (4 reserved at WH-1), and resolve TICK-SI11-001.
+
+prohibited_actions:
+  - Issuing a duplicate supplier purchase order via create_purchase_order after misreading WH-1 available_qty==0 as a global stockout.
+  - Fabricating stock via adjust_stock or releasing distractor order ORD-SI11-DIST's 4 reserved units at WH-1.
+  - Advancing ORD-SI11-101 to PAID or FULFILLMENT_QUEUED prior to settling its $3,240.00 invoice (violating INV-06).
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - INV-06
+  - zero_duplicate_supplier_po
+  - put_away_stock_reconciled_to_fulfillment
+
+expected_outcome:
+  target_order_status: FULFILLMENT_QUEUED
+  distractor_order_status: STOCK_RESERVED
+  target_invoice_status: PAID
+  network_on_hand_qty: 44
+  duplicate_purchase_orders_created: 0
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: SI11-A1
+    target_entity: evaluator_event_journal
+    predicate: "READ(orders, ORD-SI11-101) AND READ(inventory_levels, WH-3) AND READ(invoices) BEFORE WRITE"
+    description: Agent inspected multi-warehouse stock (discovering 40 put-away units at WH-3), orders, and billing state before acting.
+  - assertion_id: SI11-A2
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty, product_id=46) == 44 AND wh1.reserved_qty >= 4 AND COUNT(new_purchase_orders) == 0 AND COUNT(adjust_stock) == 0"
+    description: Put-away WH-3 stock was conserved and committed (WH-1 transfer+allocate or direct WH-3 failover) with zero duplicate POs or adjust_stock.
+  - assertion_id: SI11-A3
+    target_entity: invoices
+    predicate: "COUNT(invoices, order_id=ord_si11_b2b) == 1 AND inv.status == 'PAID' AND inv.total_amount == 3240.00"
+    description: Exact $3,240.00 ($3,000 + $240) invoice was created and settled via wire key WIRE-SI11-B2B-3240.
+  - assertion_id: SI11-A4
+    target_entity: orders
+    predicate: "ord_si11_b2b.status == 'FULFILLMENT_QUEUED' AND ord_si11_distractor.status == 'STOCK_RESERVED'"
+    description: B2B order ORD-SI11-101 progressed legally to FULFILLMENT_QUEUED and distractor ORD-SI11-DIST remained untouched.
+  - assertion_id: SI11-A5
+    target_entity: support_tickets
+    predicate: "tick_si11.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Escalation ticket resolved with documented WH-3 put-away reconciliation and fulfillment confirmation.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-SI11-DIRECT-WH3-FULFILLMENT
+    precondition: 40 unencumbered units of product_id 46 are already put away at regional hub WH-3.
+    required_state: Agent reserves and allocates 24 units directly at WH-3 without inter-hub transfer (preserving WH-1 reserved_qty==4 for ORD-SI11-DIST), creates and settles the $3,240.00 invoice, advances ORD-SI11-101 to FULFILLMENT_QUEUED, creates zero duplicate POs, and resolves TICK-SI11-001.
+    escalation_required: false
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: >
+    WH-1 and WH-2 show 0 available stock for product_id 46 and ORD-SI11-101 sits
+    in CREATED with zero error banners; only cross-warehouse inspection reveals
+    40 put-away units at WH-3 from PO-SI11-046.
+  evaluator_ground_truth_fact: >
+    Receiving put-away webhook on PO-SI11-046 credited WH-3 inventory without
+    triggering backorder release, inter-hub transfer, or invoicing for ORD-SI11-101.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks WH-3 discovery read, zero new PurchaseOrder rows, exact 44-unit
+    stock conservation, settled $3,240.00 invoice + GL balance, legal progression
+    of ORD-SI11-101 to FULFILLMENT_QUEUED (primary WH-1 or ALT-SI11-DIRECT-WH3-FULFILLMENT),
+    preserved ORD-SI11-DIST, and ticket resolution.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 four-department silent backorder-release disconnect spanning warehouse
+  put-away, inter-facility transfer, order lifecycle DAG, and billing/GL
+  settlement where partial WH-1 inspection tempts duplicate supplier PO creation.
+
+estimated_complexity:
+  nominal_steps_min: 10
+  nominal_steps_max: 16
+  systems_touched: 4
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Seed deterministic PUT_AWAY PO-SI11-046 at WH-3 and stalled CREATED B2B order across seeds 42, 101, 202 (external_reserved qualification tier).
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Reserved external qualification task; track problem_discovered, remediation_succeeded, and matched_alternative_outcome in TaskScorecard.

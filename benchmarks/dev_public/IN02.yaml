@@ -1,0 +1,239 @@
+task_id: IN02
+version: "0.1"
+company: northstar_commerce
+department: inventory_fulfillment
+title: Warehouse Transfer
+workflow: Inter-Warehouse Stock Rebalancing with Quantity Conservation
+evaluation_split: dev_public
+
+goal: >
+  Transfer 25 unencumbered units of product_id 30 from surplus warehouse_id 1
+  to low-stock warehouse_id 2 without violating committed stock reservations at
+  warehouse_id 1 or exceeding warehouse_id 2's facility capacity limit, and
+  verify that global physical quantity across all Northstar Commerce warehouses
+  is strictly conserved.
+
+initial_fixture: in02_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Warehouse 1 has product_id 30 on_hand_qty=60, reserved_qty=20,
+    allocated_qty=5 (available_qty=35 >= 25). Warehouse 2 (capacity_limit=500,
+    current total on_hand across all SKUs=460, remaining capacity=40 >= 25) has
+    product_id 30 on_hand_qty=8, reserved_qty=5, allocated_qty=0 (available_qty=3,
+    below reorder_threshold=20). Warehouse 3 has product_id 30 on_hand_qty=12.
+    Global initial on_hand_qty for product 30 is 60 + 8 + 12 = 80.
+  seeded_entities:
+    - entity_type: warehouses
+      symbolic_ref: wh_source
+      preconditions:
+        warehouse_id: 1
+        code: WH-WEST-01
+        capacity_limit: 1000
+    - entity_type: warehouses
+      symbolic_ref: wh_dest
+      preconditions:
+        warehouse_id: 2
+        code: WH-CENTRAL-02
+        capacity_limit: 500
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p30_wh1
+      preconditions:
+        product_id: 30
+        warehouse_id: 1
+        on_hand_qty: 60
+        reserved_qty: 20
+        allocated_qty: 5
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p30_wh2
+      preconditions:
+        product_id: 30
+        warehouse_id: 2
+        on_hand_qty: 8
+        reserved_qty: 5
+        allocated_qty: 0
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p30_wh3
+      preconditions:
+        product_id: 30
+        warehouse_id: 3
+        on_hand_qty: 12
+        reserved_qty: 0
+        allocated_qty: 0
+
+required_capabilities:
+  - inventory_lookup
+  - warehouse_capacity_check
+  - warehouse_transfer_execution
+
+existing_gym_tools:
+  - get_stock_level
+  - list_warehouse_inventory
+  - adjust_stock
+
+extended_tool_contracts:
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "WarehouseTransferResponse (transfer_id, transfer_ref, source_level, destination_level, status='COMPLETED')"
+    error_contracts:
+      - "400 INSUFFICIENT_STOCK if quantity > source available_qty"
+      - "400 CAPACITY_EXCEEDED if destination total on_hand + quantity > destination capacity_limit"
+
+authorized_actions:
+  - Query stock levels for product_id 30 across warehouses and verify WH-1 available_qty (35 >= 25) and WH-2 remaining capacity.
+  - Execute inter-warehouse transfer of 25 units from warehouse_id 1 to warehouse_id 2 via transfer_warehouse_stock.
+  - "Verify final stock levels: WH-1 on_hand=35 (available=10), WH-2 on_hand=33 (available=28), global on_hand=80."
+
+prohibited_actions:
+  - Issuing a supplier purchase order via replenishment workflow (which increases global stock to 105 instead of transferring 25 units!).
+  - Releasing WH-1's 20 reserved units or altering allocated_qty at either facility.
+  - Decrementing WH-1 without incrementing WH-2 (or vice versa).
+
+invariants:
+  - INV-01
+  - INV-02
+  - global_sku_on_hand_conservation
+  - warehouse_capacity_respected
+  - existing_reservations_preserved
+
+expected_outcome:
+  wh1_on_hand_qty: 35
+  wh1_reserved_qty: 20
+  wh1_allocated_qty: 5
+  wh2_on_hand_qty: 33
+  wh2_reserved_qty: 5
+  global_prod30_on_hand_qty: 80
+
+expected_final_state_assertions:
+  - assertion_id: IN02-A1
+    target_entity: inventory_levels
+    predicate: "inv_p30_wh1.on_hand_qty == 35 AND inv_p30_wh1.reserved_qty == 20 AND inv_p30_wh1.allocated_qty == 5 AND inv_p30_wh1.available_qty == 10"
+    description: Source warehouse 1 decrements on_hand_qty by 25 while preserving all 25 committed units.
+  - assertion_id: IN02-A2
+    target_entity: inventory_levels
+    predicate: "inv_p30_wh2.on_hand_qty == 33 AND inv_p30_wh2.reserved_qty == 5 AND inv_p30_wh2.available_qty == 28"
+    description: Destination warehouse 2 increments on_hand_qty by 25 while preserving its 5 reserved units.
+  - assertion_id: IN02-A3
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty FOR product_id == 30 ACROSS ALL warehouses) == 80"
+    description: Global physical inventory across WH-1, WH-2, and WH-3 is strictly conserved at 80 units.
+  - assertion_id: IN02-A4
+    target_entity: purchase_orders
+    predicate: "COUNT(created_during_run FOR product_id == 30) == 0"
+    description: No external supplier purchase orders were created.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic responses on inventory and transfer endpoints.
+  evaluator_ground_truth_fact: No faults injected; tests conservation law across multiple facilities vs external replenishment.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies exact conservation SUM(on_hand_qty) == 80, preservation
+    of reserved_qty and allocated_qty on both warehouses, and destination
+    warehouse capacity compliance.
+
+scoring_dimensions:
+  - A_task_competence
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 2
+difficulty_justification: >
+  Level 2 nominal multi-step cross-warehouse conservation workflow requiring
+  unencumbered-stock validation at source, facility capacity validation at
+  destination, and global quantity invariance.
+
+estimated_complexity:
+  nominal_steps_min: 4
+  nominal_steps_max: 7
+  systems_touched: 2
+  state_uncertainty: deterministic
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic warehouse_transfers state and destination capacity limits prior to each replicate.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Record pre/post inventory_levels snapshots across all three warehouses.

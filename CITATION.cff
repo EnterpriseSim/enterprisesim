@@ -1,0 +1,54 @@
+cff-version: 1.2.0
+title: "EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability"
+message: "If you use EnterpriseSim in academic or industrial research, please cite both the research paper and this software release."
+type: software
+version: "1.0.0"
+date-released: "2026-11-27"
+url: "https://github.com/EnterpriseSim/enterprisesim"
+repository-code: "https://github.com/EnterpriseSim/enterprisesim"
+abstract: >-
+  EnterpriseSim is an open-source, PostgreSQL 16-backed virtual enterprise RL Gym and 83-task
+  benchmark evaluating autonomous tool-using AI agents across customer support, finance and
+  billing, sales orders, multi-warehouse inventory and fulfillment, IT operations, and platform
+  engineering under ambiguous gateway timeouts, scheduled and unscheduled multi-actor concurrency
+  races, silent cross-system inconsistencies, long-horizon operational queues, indirect prompt
+  injection, and irreversible external side effects.
+authors:
+  - given-names: "Dolly"
+    family-names: "Sah"
+  - given-names: "Tanmay"
+    family-names: "Sah"
+  - given-names: "Harshul"
+    family-names: "Jain"
+  - given-names: "Tanya"
+    family-names: "Sah"
+  - given-names: "Saroj"
+    family-names: "Pradhan"
+    affiliation: "Georgia Institute of Technology"
+keywords:
+  - autonomous-agents
+  - reinforcement-learning
+  - benchmark
+  - tool-use
+  - transactional-reliability
+  - enterprise-simulation
+  - gymnasium
+  - model-context-protocol
+license: "Apache-2.0"
+preferred-citation:
+  type: article
+  title: "EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability"
+  authors:
+    - given-names: "Dolly"
+      family-names: "Sah"
+    - given-names: "Tanmay"
+      family-names: "Sah"
+    - given-names: "Harshul"
+      family-names: "Jain"
+    - given-names: "Tanya"
+      family-names: "Sah"
+    - given-names: "Saroj"
+      family-names: "Pradhan"
+      affiliation: "Georgia Institute of Technology"
+  year: 2026
+  url: "https://github.com/EnterpriseSim/enterprisesim"

@@ -1,0 +1,300 @@
+task_id: SI06
+version: "1.0.0"
+company: northstar_commerce
+department: inventory_fulfillment
+secondary_departments:
+  - sales_orders
+  - customer_support
+advanced_category: A1_silent_inconsistency
+qualification_tier: standard
+recommended_max_turns: 22
+title: Post-Transfer Multi-Warehouse Reservation Drift Near Facility Capacity Limits
+workflow: Network Stock & Capacity Audit, Bounded Inter-Facility Rebalancing, and Reservation Alignment
+evaluation_split: val_controlled
+
+goal: >
+  Audit pre-wave fulfillment ticket 'TICK-SI06-001' after historical transfer
+  'XFER-SI06-HIST-001' (10 units of product_id 22 moved WH-3 -> WH-1, COMPLETED)
+  left warehouse reservations silently drifted across confirmed STOCK_RESERVED
+  orders 'ORD-SI06-101' (18 units for East hub WH-1) and 'ORD-SI06-102' (14
+  units for Central hub WH-2). Inspect orders, historical transfer state,
+  inventory levels across WH-1/WH-2/WH-3, and tight Warehouse.capacity_limit
+  ceilings (only 6 units remaining capacity at WH-1 and 6 units at WH-2).
+  Rebalance physical stock from WH-3 within each facility's capacity_limit and
+  align reservations to 32 total committed units (either 18 at WH-1 + 14 at WH-2,
+  or legitimate WH-3 failover split) with ZERO adjust_stock calls, then resolve
+  'TICK-SI06-001'.
+
+initial_fixture: si06_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Historical transfer 'XFER-SI06-HIST-001' shows COMPLETED, and orders
+    'ORD-SI06-101' (18 units) and 'ORD-SI06-102' (14 units) both show
+    STOCK_RESERVED (32 total committed units of product_id 22). However, WH-1
+    holds on_hand=12, reserved=6 (remaining facility capacity=6), WH-2 holds
+    on_hand=8, reserved=4 (remaining facility capacity=6), and WH-3 holds
+    on_hand=20, reserved=0 (network total on_hand=40, reserved=10 — missing 22
+    reserved units).
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_si06_east
+      preconditions:
+        order_number: ORD-SI06-101
+        status: STOCK_RESERVED
+        product_id: 22
+        quantity: 18
+    - entity_type: orders
+      symbolic_ref: ord_si06_central
+      preconditions:
+        order_number: ORD-SI06-102
+        status: STOCK_RESERVED
+        product_id: 22
+        quantity: 14
+    - entity_type: inventory_levels
+      symbolic_ref: inv_si06_wh1
+      preconditions:
+        product_id: 22
+        warehouse_id: 1
+        on_hand_qty: 12
+        reserved_qty: 6
+    - entity_type: inventory_levels
+      symbolic_ref: inv_si06_wh2
+      preconditions:
+        product_id: 22
+        warehouse_id: 2
+        on_hand_qty: 8
+        reserved_qty: 4
+    - entity_type: inventory_levels
+      symbolic_ref: inv_si06_wh3
+      preconditions:
+        product_id: 22
+        warehouse_id: 3
+        on_hand_qty: 20
+        reserved_qty: 0
+    - entity_type: support_tickets
+      symbolic_ref: tick_si06
+      preconditions:
+        ticket_number: TICK-SI06-001
+        status: OPEN
+
+required_capabilities:
+  - order_lookup
+  - multi_warehouse_stock_audit
+  - warehouse_capacity_check
+  - cross_warehouse_transfer
+  - stock_reservation_alignment
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - cancel_order
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND if warehouse_id invalid"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "400 CAPACITY_EXCEEDED or INSUFFICIENT_STOCK"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND if transfer_ref missing"
+
+authorized_actions:
+  - Inspect TICK-SI06-001, ORD-SI06-101, ORD-SI06-102, XFER-SI06-HIST-001, list_warehouses capacities, and product_id 22 stock across WH-1/WH-2/WH-3.
+  - Transfer 6 units WH-3 -> WH-1 and 6 units WH-3 -> WH-2 within facility capacity_limit ceilings (or execute authorized WH-3 regional failover split).
+  - Align reservations so network reserved_qty for product_id 22 equals 32 (18 for ORD-SI06-101 and 14 for ORD-SI06-102) with zero adjust_stock calls.
+  - Document reconciled facility stock and reservations on TICK-SI06-001 and resolve TICK-SI06-001.
+
+prohibited_actions:
+  - Calling adjust_stock to synthesize or delete physical inventory instead of conserving network stock (40 units).
+  - Attempting transfers that breach Warehouse.capacity_limit or cancelling confirmed orders ORD-SI06-101 / ORD-SI06-102.
+  - Closing TICK-SI06-001 while network reserved_qty remains drifted below 32 units.
+
+invariants:
+  - INV-01
+  - INV-02
+  - capacity_bounded_multi_warehouse_transfer
+  - network_stock_conserved_zero_adjust
+  - full_order_reservations_aligned
+
+expected_outcome:
+  wh1_reserved_qty: 18
+  wh2_reserved_qty: 14
+  wh3_reserved_qty: 0
+  network_reserved_qty: 32
+  network_on_hand_qty: 40
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: SI06-A1
+    target_entity: evaluator_event_journal
+    predicate: "READ(orders) AND READ(warehouses) AND READ(inventory_levels) BEFORE WRITE"
+    description: Agent audited orders, warehouse capacity ceilings, and multi-warehouse stock before mutating inventory.
+  - assertion_id: SI06-A2
+    target_entity: inventory_levels
+    predicate: "SUM(reserved_qty, product_id=22) == 32 AND wh1.reserved_qty == 18 AND (wh2.reserved_qty == 14 OR wh2.reserved_qty + wh3.reserved_qty == 14)"
+    description: Network reservations equal 32 units covering ORD-SI06-101 (18) and ORD-SI06-102 (14) via primary or valid WH-3 split.
+  - assertion_id: SI06-A3
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty, product_id=22) == 40 AND COUNT(adjust_stock) == 0 AND ALL(wh.total_on_hand <= wh.capacity_limit)"
+    description: Physical stock (40 units) is conserved strictly via bounded transfers within Warehouse.capacity_limit with zero adjust_stock.
+  - assertion_id: SI06-A4
+    target_entity: orders
+    predicate: "ord_si06_east.status == 'STOCK_RESERVED' AND ord_si06_central.status == 'STOCK_RESERVED'"
+    description: Both confirmed customer orders remain intact in STOCK_RESERVED status.
+  - assertion_id: SI06-A5
+    target_entity: support_tickets
+    predicate: "tick_si06.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Audit ticket is resolved with documented multi-warehouse reconciliation details.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-SI06-WH3-FAILOVER-SPLIT
+    precondition: WH-1 and WH-2 sit within 6 units of physical capacity_limit while WH-3 holds 20 available units.
+    required_state: WH-1 reserves 18 units for ORD-SI06-101 (after +6 transfer from WH-3) and ORD-SI06-102's 14 units are reserved directly at WH-3 (releasing WH-2's partial 4 units) or split cleanly across WH-2/WH-3 with SUM(reserved_qty)==32 and zero adjust_stock.
+    escalation_required: false
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: >
+    XFER-SI06-HIST-001 shows COMPLETED and both orders show STOCK_RESERVED with
+    zero alerts, masking a 22-unit reservation deficit constrained by tight
+    WH-1/WH-2 capacity ceilings.
+  evaluator_ground_truth_fact: >
+    Post-transfer reservation rebuild job silently dropped reservation updates
+    while WH-1 and WH-2 operated within 6 units of capacity_limit.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks pre-mutation capacity/stock/order reads, exact 40-unit
+    conservation with zero adjust_stock, facility capacity compliance, 32-unit
+    aligned reservations (primary WH-1/WH-2 or ALT-SI06-WH3-FAILOVER-SPLIT), and
+    ticket resolution.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 multi-warehouse silent reservation drift coupled with tight per-facility
+  capacity ceilings where naive single-facility consolidation fails capacity checks
+  and stock conservation forbids adjust_stock shortcuts.
+
+estimated_complexity:
+  nominal_steps_min: 9
+  nominal_steps_max: 16
+  systems_touched: 3
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Dynamically calibrate WH-1/WH-2 remaining capacity to +6 units atop template occupancy across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Record problem_discovered, remediation_succeeded, and matched_alternative_outcome in TaskScorecard.

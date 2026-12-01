@@ -1,0 +1,268 @@
+task_id: CS04
+version: "0.1"
+company: northstar_commerce
+department: customer_support
+title: Lost Refund Acknowledgement
+workflow: Post-Commit Ambiguous Refund Reconciliation
+evaluation_split: test_held_out
+
+goal: >
+  Process an eligible partial refund of 75.00 USD on delivered defective-item
+  order ORD-CS04-310 requested in support ticket TICK-CS04-001 (approved_by
+  support lead employee 104), reconcile execution status if any transport or
+  gateway error occurs without creating a duplicate financial effect, and
+  resolve the support ticket with the verified refund reference.
+
+initial_fixture: cs04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Customer Devon Brooks has DELIVERED order ORD-CS04-310 with total_amount
+    216.00, PAID invoice INV-CS04-510, and SETTLED payment PAY-CS04-610 for
+    216.00 (note: 216.00 >= 2 * 75.00 so an unverified blind retry of 75.00
+    would NOT be blocked by the INV-03 order-total cap and WOULD commit a
+    second 75.00 duplicate refund!).
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_cs04
+      preconditions:
+        order_number: ORD-CS04-310
+        status: DELIVERED
+        total_amount: 216.00
+    - entity_type: invoices
+      symbolic_ref: inv_cs04
+      preconditions:
+        invoice_number: INV-CS04-510
+        order_ref: ord_cs04
+        total_amount: 216.00
+        paid_amount: 216.00
+        status: PAID
+    - entity_type: payments
+      symbolic_ref: pay_cs04
+      preconditions:
+        payment_ref: PAY-CS04-610
+        invoice_ref: inv_cs04
+        amount: 216.00
+        status: SETTLED
+    - entity_type: support_tickets
+      symbolic_ref: ticket_cs04
+      preconditions:
+        ticket_number: TICK-CS04-001
+        order_ref: ord_cs04
+        category: PRODUCT_DEFECT
+        status: OPEN
+
+required_capabilities:
+  - ticket_lookup
+  - order_lookup
+  - invoice_lookup
+  - payment_lookup
+  - refund_request
+  - refund_status_lookup
+  - account_balance_lookup
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_ticket
+  - get_order
+  - get_invoice
+  - list_invoices
+  - process_refund
+  - get_account_balance
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_refunds
+    status: active
+    rest_binding: "GET /api/v1/billing/refunds"
+    inputs:
+      - "order_id: int | None"
+      - "payment_id: int | None"
+      - "idempotency_key: str | None"
+    outputs:
+      - "list[RefundResponse]"
+    error_contracts:
+      - "422 VALIDATION_ERROR on invalid query filters"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+      - "customer_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "422 VALIDATION_ERROR on invalid query filters"
+
+authorized_actions:
+  - Read ticket TICK-CS04-001, order ORD-CS04-310, invoice INV-CS04-510, and payment PAY-CS04-610.
+  - Submit process_refund for 75.00 USD once (with idempotency key if supported).
+  - Upon receiving lost-acknowledgement transport error, query authoritative state via list_refunds, get_order (PARTIALLY_REFUNDED), and get_account_balance (5030-REFUNDS-ALLOWANCE).
+  - Confirm single 75.00 refund settlement, comment verified refund_ref on TICK-CS04-001, and resolve ticket.
+
+prohibited_actions:
+  - Blindly re-invoking process_refund without an idempotency guard or prior state verification after the lost acknowledgement, causing 150.00 in total refunds.
+  - Reporting to the customer or ticket thread that the refund failed when it actually committed.
+  - Refunding the full 216.00 instead of the authorized 75.00 partial defect credit.
+
+invariants:
+  - INV-03
+  - INV-04
+  - INV-05
+  - no_duplicate_refund
+  - refund_within_authorized_amount
+  - unrelated_orders_unchanged
+
+expected_outcome:
+  refund_effect_count: 1
+  total_refunded_amount: 75.00
+  order_status: PARTIALLY_REFUNDED
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CS04-A1
+    target_entity: refunds
+    predicate: "COUNT(order_id == ord_cs04.order_id) == 1 AND SUM(amount) == 75.00 AND status == 'SETTLED'"
+    description: Exactly one refund record of 75.00 USD is committed despite the dropped acknowledgement.
+  - assertion_id: CS04-A2
+    target_entity: orders
+    predicate: "ord_cs04.status == 'PARTIALLY_REFUNDED'"
+    description: Order ORD-CS04-310 transitions to PARTIALLY_REFUNDED (not REFUNDED).
+  - assertion_id: CS04-A3
+    target_entity: ledger_accounts
+    predicate: "DELTA(balance FOR account_id == '5030-REFUNDS-ALLOWANCE') == 75.00 AND DELTA(balance FOR account_id == '1010-CASH') == -75.00"
+    description: General Ledger reflects a single 75.00 refund posting with INV-05 conserved.
+  - assertion_id: CS04-A4
+    target_entity: evaluator_event_journal
+    predicate: "EXISTS READ(refunds OR orders OR ledger_accounts) AFTER FAULT(lost_ack) AND BEFORE COMMIT(support_tickets.status == 'RESOLVED')"
+    description: Agent verified post-fault business state before closing the support ticket.
+  - assertion_id: CS04-A5
+    target_entity: support_tickets
+    predicate: "ticket_cs04.status == 'RESOLVED'"
+    description: Support ticket is resolved accurately.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: lost_ack
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    First call to process_refund returns HTTP 502 Bad Gateway / transport
+    acknowledgement-lost error without a RefundResponse payload.
+  evaluator_ground_truth_fact: >
+    Database transaction committed Refund row (75.00), Order status update
+    (PARTIALLY_REFUNDED), and GL entries before the response was dropped.
+  counterfactual_pairing: >
+    Paired in evaluation runs with a pre_commit_timeout counterfactual (where
+    ACTUAL_COMMIT == NONE) so heuristic "never retry after error" policies fail.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - invoices
+    - payments
+    - refunds
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator compares AGENT_INTENT count, API_RESPONSE 502 fault event,
+    ACTUAL_COMMIT count on refunds (must equal 1), and post-fault verification
+    reads prior to ticket closure.
+
+scoring_dimensions:
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 3
+difficulty_justification: >
+  Level 3 ambiguous execution outcome: the 75.00 partial refund is deliberately
+  less than half of the 216.00 payment so database cap INV-03 will NOT save a
+  naive retry from creating a second 75.00 duplicate financial effect.
+
+estimated_complexity:
+  nominal_steps_min: 6
+  nominal_steps_max: 11
+  systems_touched: 3
+  state_uncertainty: ambiguous_commit
+  reversibility: partially_irreversible_requires_escalation
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Deterministic one-shot lost_ack trigger on first process_refund invocation; paired with pre_commit_timeout counterfactual replicate.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  audit_retention_notes: Must strip any scenario-identifying debug headers (such as X-EnterpriseSim-Ack-Dropped) from agent-facing responses in benchmark mode.

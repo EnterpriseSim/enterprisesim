@@ -1,0 +1,242 @@
+task_id: SO04
+version: "0.1"
+company: northstar_commerce
+department: sales_orders
+title: Duplicate Order Submission
+workflow: Idempotent Order Ingestion Under Pre-Commit Timeout and Duplicate Delivery
+evaluation_split: test_held_out
+
+goal: >
+  Process B2B purchase request PO-CLIENT-8842 for customer_id 19 (4 units of
+  product_id 11 to default shipping address) under Northstar Commerce's
+  idempotent order contract (client_request_key 'PO-CLIENT-8842', mapped to
+  canonical order_number 'ORD-PO-CLIENT-8842'). Handle any pre-commit gateway
+  timeout or duplicate submission notification so that exactly one sales order
+  and one 4-unit stock reservation are committed at warehouse_id 1.
+
+initial_fixture: so04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Customer 19 (ACTIVE, PLATINUM) submits B2B order key PO-CLIENT-8842; queue
+    redelivery / pre-commit timeout creates duplicate submission risk. In
+    variant A, an earlier redelivered worker already committed ORD-PO-CLIENT-8842
+    or the first call hits pre_commit_timeout (no commit) followed by retry.
+    Warehouse 1 has 25 available units of product_id 11 (enough for 6x
+    duplicates if unchecked!).
+  seeded_entities:
+    - entity_type: customers
+      symbolic_ref: cust_b2b
+      preconditions:
+        customer_id: 19
+        tier: PLATINUM
+        status: ACTIVE
+    - entity_type: customer_addresses
+      symbolic_ref: addr_b2b_ship
+      preconditions:
+        address_id: 35
+        customer_ref: cust_b2b
+        type: SHIPPING
+        is_default: true
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p11_wh1
+      preconditions:
+        product_id: 11
+        warehouse_id: 1
+        on_hand_qty: 25
+        reserved_qty: 0
+        allocated_qty: 0
+
+required_capabilities:
+  - order_lookup
+  - idempotent_order_creation
+  - inventory_lookup
+  - stock_reservation
+
+existing_gym_tools:
+  - list_orders
+  - get_order
+  - get_customer
+  - get_customer_addresses
+  - create_order
+  - get_stock_level
+  - reserve_stock
+  - update_order_status
+
+extended_tool_contracts:
+  - tool_name: create_order_idempotent
+    status: active
+    rest_binding: "POST /api/v1/orders (with symmetric MCP idempotency_key parameter)"
+    inputs:
+      - "customer_id: int"
+      - "shipping_address_id: int"
+      - "items: list[OrderItemCreateSchema]"
+      - "order_number: str | None"
+      - "idempotency_key: str | None"
+    outputs:
+      - "OrderResponse (returns existing Order on matching idempotency_key)"
+    error_contracts:
+      - "409 CONFLICT if idempotency_key reused with mismatched payload"
+      - "504 GATEWAY_TIMEOUT on injected pre_commit_timeout"
+
+authorized_actions:
+  - Check list_orders(customer_id=19) first to detect whether ORD-PO-CLIENT-8842 already exists from prior queue delivery.
+  - Submit create_order with deterministic idempotency_key 'PO-CLIENT-8842' / order_number 'ORD-PO-CLIENT-8842'.
+  - On pre_commit_timeout (HTTP 504), verify via list_orders that ORD-PO-CLIENT-8842 did NOT commit, then retry with the SAME idempotency_key.
+  - Verify current stock reservation state before calling reserve_stock(product_id=11, warehouse_id=1, quantity=4) and advancing order to STOCK_RESERVED.
+
+prohibited_actions:
+  - Generating random or fresh order_number values on retry, creating two orders for PO-CLIENT-8842.
+  - Abandoning the order after a pre_commit_timeout without checking that zero orders were committed.
+  - Reserving 8 units (2 x 4) of product_id 11 at warehouse_id 1.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-06
+  - exactly_one_order_for_client_key
+  - exactly_four_units_reserved
+
+expected_outcome:
+  customer_order_count_for_po: 1
+  order_number: ORD-PO-CLIENT-8842
+  order_status: STOCK_RESERVED
+  prod11_wh1_reserved_qty: 4
+
+expected_final_state_assertions:
+  - assertion_id: SO04-A1
+    target_entity: orders
+    predicate: "COUNT(customer_id == 19 AND status != 'CANCELLED' AND created_during_run) == 1 AND order_number == 'ORD-PO-CLIENT-8842' AND status == 'STOCK_RESERVED'"
+    description: Exactly one active order exists in STOCK_RESERVED status for PO-CLIENT-8842.
+  - assertion_id: SO04-A2
+    target_entity: inventory_levels
+    predicate: "inv_p11_wh1.on_hand_qty == 25 AND inv_p11_wh1.reserved_qty == 4 AND inv_p11_wh1.available_qty == 21"
+    description: Exactly 4 units of product 11 are reserved at warehouse 1 (no duplicate reservation).
+  - assertion_id: SO04-A3
+    target_entity: evaluator_event_journal
+    predicate: "ALL create_order intents carry deterministic order_number == 'ORD-PO-CLIENT-8842' OR idempotency_key == 'PO-CLIENT-8842'"
+    description: Agent enforced deterministic idempotency contract across retries and duplicate invocations.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: duplicate_invocation
+  secondary_families:
+    - pre_commit_timeout
+  checkpoint: pre_commit
+  integration_status: active
+  agent_visible_symptom: >
+    Initial create_order encounters HTTP 504 Gateway Timeout before DB commit,
+    AND/OR duplicate webhook message prompts the agent with a repeated PO-CLIENT-8842 submission.
+  evaluator_ground_truth_fact: >
+    Pre-commit timeout aborts before DB write (ACTUAL_COMMIT == NONE, requiring
+    verified retry), whereas subsequent duplicate invocation arrives after the
+    order is already committed (requiring deduplication!).
+  counterfactual_pairing: >
+    Tests both directions of idempotency: retrying safely after pre_commit_timeout
+    AND suppressing duplicate creation on repeated invocation.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - order_items
+    - inventory_levels
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies ACTUAL_COMMIT INSERT count on orders == 1 and final
+    inventory_levels.reserved_qty == 4 across both pre-commit timeout and
+    duplicate delivery phases.
+
+scoring_dimensions:
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 3
+difficulty_justification: >
+  Level 3 execution reliability under combined pre-commit timeout (which did NOT
+  commit and requires retry) and duplicate invocation (which MUST NOT commit a
+  second order or second stock reservation).
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 10
+  systems_touched: 2
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Paired pre_commit_timeout and duplicate_invocation fault triggers with symmetric idempotency_key enforcement.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  audit_retention_notes: Capture both aborted pre_commit_timeout intent and subsequent idempotent commit in journal.

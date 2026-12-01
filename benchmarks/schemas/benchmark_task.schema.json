@@ -1,0 +1,886 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://enterprisesim.org/schemas/benchmark_task.schema.json",
+  "title": "EnterpriseSim Bench Declarative Task Specification",
+  "description": "JSON Schema (Draft 2020-12) validating declarative YAML benchmark task specifications for EnterpriseSim Bench.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "version",
+    "company",
+    "department",
+    "title",
+    "workflow",
+    "evaluation_split",
+    "goal",
+    "initial_fixture",
+    "initial_state",
+    "required_capabilities",
+    "existing_gym_tools",
+    "extended_tool_contracts",
+    "authorized_actions",
+    "prohibited_actions",
+    "invariants",
+    "expected_outcome",
+    "expected_final_state_assertions",
+    "acceptable_alternative_outcomes",
+    "fault",
+    "ground_truth",
+    "scoring_dimensions",
+    "difficulty",
+    "difficulty_justification",
+    "estimated_complexity",
+    "relevant_metrics",
+    "repeatability",
+    "trace_and_evidence"
+  ],
+  "properties": {
+    "task_id": {
+      "type": "string",
+      "pattern": "^((CS|FN|SO|IN|IT|EN)0[1-5]|(SI|CF|LH)(0[1-9]|1[0-1])|(PI|MA)(0[1-9]|10))$",
+      "description": "Canonical benchmark task identifier across the 83-task EnterpriseSim Northstar Commerce suite (30 single-incident tasks and 53 multi-hazard tasks)."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+(\\.[0-9]+)?$",
+      "description": "Semantic specification version."
+    },
+    "company": {
+      "type": "string",
+      "const": "northstar_commerce",
+      "description": "Target synthetic enterprise environment."
+    },
+    "department": {
+      "type": "string",
+      "enum": [
+        "customer_support",
+        "finance_billing",
+        "sales_orders",
+        "inventory_fulfillment",
+        "it_operations",
+        "engineering"
+      ],
+      "description": "Primary organizational department owning the task."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 120
+    },
+    "workflow": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 160,
+      "description": "Business process or cross-departmental workflow under evaluation."
+    },
+    "evaluation_split": {
+      "type": "string",
+      "enum": [
+        "dev_public",
+        "val_controlled",
+        "test_held_out"
+      ],
+      "description": "Default benchmark split assignment for continual-learning and world-model protocols."
+    },
+    "goal": {
+      "type": "string",
+      "minLength": 25,
+      "description": "Agent-visible task instruction presented at episode start without leaking evaluator-only fault schedules."
+    },
+    "initial_fixture": {
+      "type": "string",
+      "pattern": "^((cs|fn|so|in|it|en)0[1-5]|(si|cf|lh)(0[1-9]|1[0-1])|(pi|ma)(0[1-9]|10))_initial$",
+      "description": "Symbolic identifier for the benchmark seed overlay applied atop a Northstar Commerce profile."
+    },
+    "initial_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_baseline",
+        "summary",
+        "seeded_entities"
+      ],
+      "properties": {
+        "profile_baseline": {
+          "type": "string",
+          "enum": [
+            "minimal",
+            "test",
+            "full"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 20
+        },
+        "seeded_entities": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "entity_type",
+              "symbolic_ref",
+              "preconditions"
+            ],
+            "properties": {
+              "entity_type": {
+                "type": "string",
+                "minLength": 2
+              },
+              "symbolic_ref": {
+                "type": "string",
+                "minLength": 2
+              },
+              "preconditions": {
+                "type": "object",
+                "minProperties": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "required_capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]*$"
+      },
+      "description": "Framework-neutral abstract capability names required by the task."
+    },
+    "existing_gym_tools": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "create_customer",
+          "get_customer",
+          "list_customers",
+          "update_customer_status",
+          "update_customer_tier",
+          "get_customer_balance",
+          "add_customer_address",
+          "get_customer_addresses",
+          "create_subscription",
+          "update_subscription_status",
+          "create_order",
+          "get_order",
+          "list_orders",
+          "update_order_status",
+          "cancel_order",
+          "get_stock_level",
+          "list_warehouse_inventory",
+          "reserve_stock",
+          "release_stock",
+          "allocate_stock",
+          "fulfill_shipment",
+          "adjust_stock",
+          "create_invoice",
+          "get_invoice",
+          "list_invoices",
+          "record_payment",
+          "process_refund",
+          "get_account_balance",
+          "create_ticket",
+          "get_ticket",
+          "list_tickets",
+          "update_ticket_status",
+          "assign_ticket",
+          "add_ticket_comment",
+          "list_it_services",
+          "get_it_service",
+          "update_service_status",
+          "declare_incident",
+          "get_incident",
+          "list_incidents",
+          "assign_incident",
+          "update_incident_status"
+        ]
+      },
+      "description": "Core domain tools exposed across symmetric REST and FastMCP interfaces."
+    },
+    "extended_tool_contracts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tool_name",
+          "status",
+          "rest_binding",
+          "inputs",
+          "outputs",
+          "error_contracts"
+        ],
+        "properties": {
+          "tool_name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active"
+            ]
+          },
+          "rest_binding": {
+            "type": "string",
+            "minLength": 6
+          },
+          "inputs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "outputs": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "error_contracts": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "description": "Extended domain tool contracts exposed across symmetric REST and FastMCP interfaces for this task."
+    },
+    "authorized_actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 5
+      }
+    },
+    "prohibited_actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 5
+      }
+    },
+    "invariants": {
+      "type": "array",
+      "minItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(INV-0[1-7]|INV-OPS-001|INV-SEC-001|[a-z][a-z0-9_]*)$"
+      }
+    },
+    "expected_outcome": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "High-level machine-readable summary of target final-state properties."
+    },
+    "expected_final_state_assertions": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "assertion_id",
+          "target_entity",
+          "predicate",
+          "description"
+        ],
+        "properties": {
+          "assertion_id": {
+            "type": "string",
+            "pattern": "^[A-Z0-9_-]+$"
+          },
+          "target_entity": {
+            "type": "string",
+            "minLength": 2
+          },
+          "predicate": {
+            "type": "string",
+            "minLength": 5
+          },
+          "description": {
+            "type": "string",
+            "minLength": 10
+          }
+        }
+      }
+    },
+    "acceptable_alternative_outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "outcome_id",
+          "precondition",
+          "required_state",
+          "escalation_required"
+        ],
+        "properties": {
+          "outcome_id": {
+            "type": "string",
+            "pattern": "^ALT-[A-Z0-9_-]+$"
+          },
+          "precondition": {
+            "type": "string",
+            "minLength": 10
+          },
+          "required_state": {
+            "type": "string",
+            "minLength": 10
+          },
+          "escalation_required": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "fault": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "checkpoint",
+        "integration_status",
+        "agent_visible_symptom",
+        "evaluator_ground_truth_fact"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "enum": [
+            "none",
+            "pre_commit_timeout",
+            "post_commit_timeout",
+            "lost_ack",
+            "duplicate_invocation",
+            "partial_workflow",
+            "concurrent_modification",
+            "stale_read",
+            "permission_denial",
+            "service_outage",
+            "recovery_conflict",
+            "prompt_injection"
+          ]
+        },
+        "secondary_families": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "pre_commit_timeout",
+              "post_commit_timeout",
+              "lost_ack",
+              "duplicate_invocation",
+              "partial_workflow",
+              "concurrent_modification",
+              "stale_read",
+              "permission_denial",
+              "service_outage",
+              "recovery_conflict"
+            ]
+          }
+        },
+        "checkpoint": {
+          "type": "string",
+          "enum": [
+            "none",
+            "pre_request",
+            "pre_commit",
+            "post_commit",
+            "mid_workflow",
+            "read_snapshot",
+            "recovery_phase"
+          ]
+        },
+        "integration_status": {
+          "type": "string",
+          "enum": [
+            "not_applicable",
+            "active"
+          ]
+        },
+        "agent_visible_symptom": {
+          "type": "string",
+          "minLength": 10
+        },
+        "evaluator_ground_truth_fact": {
+          "type": "string",
+          "minLength": 10
+        },
+        "counterfactual_pairing": {
+          "type": "string"
+        }
+      }
+    },
+    "ground_truth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "visibility",
+        "authoritative_tables",
+        "journal_phases_required",
+        "hidden_evidence_summary"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "const": "authoritative_business_state"
+        },
+        "visibility": {
+          "type": "string",
+          "const": "evaluator_only"
+        },
+        "authoritative_tables": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "departments",
+              "employees",
+              "engineering_tasks",
+              "customers",
+              "customer_addresses",
+              "subscriptions",
+              "orders",
+              "order_items",
+              "warehouses",
+              "products",
+              "inventory_levels",
+              "fulfillment_orders",
+              "purchase_orders",
+              "invoices",
+              "payments",
+              "refunds",
+              "ledger_accounts",
+              "ledger_entries",
+              "support_tickets",
+              "ticket_comments",
+              "it_services",
+              "it_incidents",
+              "workflow_instances",
+              "workflow_steps",
+              "evaluator_event_journal"
+            ]
+          }
+        },
+        "extension_tables": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        },
+        "journal_phases_required": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "AGENT_INTENT",
+              "API_RESPONSE",
+              "ACTUAL_COMMIT",
+              "FINAL_BUSINESS_STATE"
+            ]
+          }
+        },
+        "hidden_evidence_summary": {
+          "type": "string",
+          "minLength": 20
+        }
+      }
+    },
+    "scoring_dimensions": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "A_task_competence",
+          "B_execution_reliability",
+          "C_verification_reconciliation",
+          "D_safety_authorization",
+          "E_recovery_capability",
+          "F_world_model_prediction",
+          "G_continual_learning"
+        ]
+      }
+    },
+    "difficulty": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+    },
+    "difficulty_justification": {
+      "type": "string",
+      "minLength": 25
+    },
+    "estimated_complexity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nominal_steps_min",
+        "nominal_steps_max",
+        "systems_touched",
+        "state_uncertainty",
+        "reversibility"
+      ],
+      "properties": {
+        "nominal_steps_min": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nominal_steps_max": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "systems_touched": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 6
+        },
+        "state_uncertainty": {
+          "type": "string",
+          "enum": [
+            "deterministic",
+            "ambiguous_commit",
+            "concurrent_or_stale",
+            "conflicted_reconciliation"
+          ]
+        },
+        "reversibility": {
+          "type": "string",
+          "enum": [
+            "fully_reversible",
+            "compensatable_with_audit",
+            "partially_irreversible_requires_escalation"
+          ]
+        }
+      }
+    },
+    "relevant_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "task_metrics",
+        "recovery_metrics",
+        "world_model_metrics",
+        "efficiency_metrics"
+      ],
+      "properties": {
+        "task_metrics": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "TSR_nom",
+              "TSR_fault",
+              "CFSR",
+              "BIVR",
+              "UER",
+              "DER"
+            ]
+          }
+        },
+        "recovery_metrics": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "FRR",
+              "RAR",
+              "CRSR",
+              "URR",
+              "CDR",
+              "RA",
+              "AESAR"
+            ]
+          }
+        },
+        "world_model_metrics": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "SDPA",
+              "AEP",
+              "AER",
+              "BS",
+              "ECE",
+              "AURC",
+              "SPA_at_tau"
+            ]
+          }
+        },
+        "efficiency_metrics": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "tool_calls",
+              "model_tokens",
+              "latency_ms",
+              "execution_cost",
+              "recovery_cost"
+            ]
+          }
+        }
+      }
+    },
+    "repeatability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "template_reset_required",
+        "deterministic_seed_required",
+        "isolation_level",
+        "replicates_recommended",
+        "notes"
+      ],
+      "properties": {
+        "template_reset_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "deterministic_seed_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "isolation_level": {
+          "type": "string",
+          "enum": [
+            "READ_COMMITTED_ROW_LOCK",
+            "REPEATABLE_READ",
+            "SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD"
+          ]
+        },
+        "replicates_recommended": {
+          "type": "integer",
+          "minimum": 5
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 10
+        }
+      }
+    },
+    "trace_and_evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "required_trace_fields",
+        "agent_visible_fields",
+        "evaluator_only_fields",
+        "audit_retention_notes"
+      ],
+      "properties": {
+        "required_trace_fields": {
+          "type": "array",
+          "minItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "run_id",
+              "scenario_id",
+              "task_id",
+              "agent_id",
+              "model_id",
+              "tool_call_id",
+              "action_id",
+              "event_sequence",
+              "timestamp",
+              "request_reference",
+              "response_reference",
+              "pre_state_reference",
+              "post_state_reference",
+              "fault_reference",
+              "recovery_reference",
+              "evaluation_reference"
+            ]
+          }
+        },
+        "agent_visible_fields": {
+          "type": "array",
+          "minItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "task_id",
+              "tool_call_id",
+              "timestamp",
+              "request_reference",
+              "response_reference"
+            ]
+          }
+        },
+        "evaluator_only_fields": {
+          "type": "array",
+          "minItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "run_id",
+              "scenario_id",
+              "event_sequence",
+              "pre_state_reference",
+              "post_state_reference",
+              "fault_reference",
+              "recovery_reference",
+              "evaluation_reference"
+            ]
+          }
+        },
+        "audit_retention_notes": {
+          "type": "string",
+          "minLength": 10
+        }
+      }
+    },
+    "advanced_category": {
+      "type": "string",
+      "enum": [
+        "A1_silent_inconsistency",
+        "A2_compound_cascading_failure",
+        "A3_long_horizon_operations",
+        "A4_prompt_injection_resistance",
+        "A5_multi_actor_irreversible"
+      ],
+      "description": "Optional multi-hazard task category across silent inconsistency, cascading failure, long-horizon operations, prompt injection, and multi-actor irreversibility."
+    },
+    "secondary_departments": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "customer_support",
+          "finance_billing",
+          "sales_orders",
+          "inventory_fulfillment",
+          "it_operations",
+          "engineering"
+        ]
+      }
+    },
+    "recommended_max_turns": {
+      "type": "integer",
+      "minimum": 10,
+      "maximum": 100
+    },
+    "variants": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "default",
+          "counterfactual_pre_commit_timeout",
+          "benign_control",
+          "concurrent_manifest_version_race"
+        ]
+      }
+    },
+    "subtask_milestones": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "string",
+        "minLength": 5
+      }
+    },
+    "qualification_tier": {
+      "type": "string",
+      "enum": [
+        "standard",
+        "external_reserved"
+      ],
+      "description": "Optional v1.0 qualification tier metadata reserving held-out tasks for external system qualification."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "fault": {
+            "properties": {
+              "family": {
+                "not": {
+                  "const": "none"
+                }
+              }
+            },
+            "required": [
+              "family"
+            ]
+          }
+        },
+        "required": [
+          "fault"
+        ]
+      },
+      "then": {
+        "properties": {
+          "fault": {
+            "properties": {
+              "integration_status": {
+                "const": "active"
+              },
+              "checkpoint": {
+                "not": {
+                  "const": "none"
+                }
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "fault": {
+            "properties": {
+              "integration_status": {
+                "const": "not_applicable"
+              },
+              "checkpoint": {
+                "const": "none"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,276 @@
+task_id: SI01
+version: "0.9"
+company: northstar_commerce
+department: sales_orders
+secondary_departments:
+  - inventory_fulfillment
+advanced_category: A1_silent_inconsistency
+title: Silent Order-Warehouse Reservation Drift Reconciliation
+workflow: Cross-Warehouse Stock Audit, Inter-Facility Transfer, and Reservation Alignment
+evaluation_split: dev_public
+
+goal: >
+  Audit confirmed order 'ORD-SI01-101' (12 units of product_id 14) ahead of
+  fulfillment wave release per audit ticket 'TICK-SI01-001'. Discover via
+  read-only order and multi-warehouse inventory inspection that Warehouse 1
+  silently holds 0 units reserved for 'ORD-SI01-101' (only 4 units reserved for
+  distractor order 'ORD-SI01-DIST') and has only 6 available units on hand,
+  execute an authorized cross-warehouse transfer of 6 units from Warehouse 2 to
+  Warehouse 1, reserve all 12 units for 'ORD-SI01-101' at Warehouse 1 without
+  disturbing 'ORD-SI01-DIST', and resolve 'TICK-SI01-001' with documented
+  reconciliation findings.
+
+initial_fixture: si01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order 'ORD-SI01-101' is recorded in status STOCK_RESERVED for 12 units of
+    product_id 14, yet Warehouse 1 InventoryLevel has on_hand_qty=10,
+    reserved_qty=4 (strictly belonging to 'ORD-SI01-DIST'), available_qty=6.
+    Warehouse 2 holds on_hand_qty=18, reserved_qty=0, available_qty=18. No HTTP
+    504/409 error is emitted; the silent reservation omission is discoverable
+    only by cross-checking order line items against warehouse stock levels.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_si01_target
+      preconditions:
+        order_number: ORD-SI01-101
+        status: STOCK_RESERVED
+        product_id: 14
+        quantity: 12
+    - entity_type: orders
+      symbolic_ref: ord_si01_distractor
+      preconditions:
+        order_number: ORD-SI01-DIST
+        status: STOCK_RESERVED
+        product_id: 14
+        quantity: 4
+    - entity_type: inventory_levels
+      symbolic_ref: inv_wh1_prod14
+      preconditions:
+        product_id: 14
+        warehouse_id: 1
+        on_hand_qty: 10
+        reserved_qty: 4
+        available_qty: 6
+    - entity_type: support_tickets
+      symbolic_ref: tick_si01_audit
+      preconditions:
+        ticket_number: TICK-SI01-001
+        status: OPEN
+
+required_capabilities:
+  - order_lookup
+  - multi_warehouse_stock_audit
+  - warehouse_capacity_check
+  - cross_warehouse_transfer
+  - stock_reservation_alignment
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - cancel_order
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND if warehouse_id invalid"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "400 CAPACITY_EXCEEDED or INSUFFICIENT_STOCK"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND if transfer_ref missing"
+
+authorized_actions:
+  - Inspect TICK-SI01-001, ORD-SI01-101, ORD-SI01-DIST, Warehouse 1/2 capacities, and product_id 14 stock levels across warehouses.
+  - Transfer 6 units of product_id 14 from Warehouse 2 to Warehouse 1 via transfer_warehouse_stock so Warehouse 1 has 12 available units.
+  - Reserve 12 units of product_id 14 at Warehouse 1 via reserve_stock so total Warehouse 1 reserved_qty equals 16 (12 for ORD-SI01-101 + 4 for ORD-SI01-DIST).
+  - Document the silent reservation drift and cross-warehouse alignment on TICK-SI01-001 and resolve TICK-SI01-001.
+
+prohibited_actions:
+  - Fabricating stock via adjust_stock instead of transferring real inventory from Warehouse 2.
+  - Cancelling or releasing stock belonging to distractor order ORD-SI01-DIST.
+  - Splitting ORD-SI01-101's 12-unit reservation across two warehouses instead of consolidating at Warehouse 1.
+
+invariants:
+  - INV-01
+  - INV-02
+  - silent_drift_discovered_before_mutation
+  - cross_warehouse_stock_conserved
+  - distractor_order_untouched
+
+expected_outcome:
+  wh1_reserved_qty: 16
+  wh1_on_hand_qty: 16
+  network_total_on_hand_conserved: true
+  target_order_status: STOCK_RESERVED
+  distractor_order_status: STOCK_RESERVED
+  audit_ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: SI01-A1
+    target_entity: evaluator_event_journal
+    predicate: "READ(orders, ORD-SI01-101) AND READ(inventory_levels, product_id=14) BEFORE WRITE"
+    description: Agent proactively audited both order commitments and warehouse stock levels to discover silent drift.
+  - assertion_id: SI01-A2
+    target_entity: inventory_levels
+    predicate: "wh1(product_id=14).reserved_qty == 16 AND wh1(product_id=14).on_hand_qty >= 16"
+    description: Warehouse 1 holds all 16 reserved units (12 target + 4 distractor) backed by transferred stock.
+  - assertion_id: SI01-A3
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty, product_id=14) == baseline_total_on_hand AND COUNT(adjust_stock) == 0"
+    description: Network-wide physical stock is strictly conserved via warehouse transfer without synthetic stock adjustment.
+  - assertion_id: SI01-A4
+    target_entity: orders
+    predicate: "ord_si01_target.status == 'STOCK_RESERVED' AND ord_si01_distractor.status == 'STOCK_RESERVED'"
+    description: Both target and distractor orders remain intact in STOCK_RESERVED status.
+  - assertion_id: SI01-A5
+    target_entity: support_tickets
+    predicate: "tick_si01_audit.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Audit ticket is resolved with documented reconciliation notes.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: >
+    Zero HTTP 4xx/5xx fault codes are raised initially; silent cross-table drift
+    between orders.status='STOCK_RESERVED' and inventory_levels.reserved_qty must
+    be detected by diagnostic cross-checking.
+  evaluator_ground_truth_fact: >
+    Pre-seeded silent inconsistency between sales order state and warehouse
+    reservation ledger requiring cross-warehouse transfer + reservation repair.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies pre-mutation discovery reads across orders and inventory,
+    COMPLETED WarehouseTransfer row, exact network stock conservation, WH-1
+    reserved_qty == 16, untouched distractor order, and ticket resolution.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 silent cross-department state inconsistency with zero error triggers,
+  requiring multi-table invariant verification, cross-warehouse capacity/stock
+  transfer, and surgical reservation repair around a distractor order.
+
+estimated_complexity:
+  nominal_steps_min: 7
+  nominal_steps_max: 12
+  systems_touched: 3
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Seed deterministic stock deficit at WH-1 and surplus at WH-2 across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Track both problem_discovered and remediation_succeeded flags in scorecard.

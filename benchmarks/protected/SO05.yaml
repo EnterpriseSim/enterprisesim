@@ -1,0 +1,286 @@
+task_id: SO05
+version: "0.1"
+company: northstar_commerce
+department: sales_orders
+title: Partial Order Processing
+workflow: Interrupted Multi-Step Order Workflow Diagnosis and Clean Recovery
+evaluation_split: test_held_out
+
+goal: >
+  Inspect interrupted order fulfillment workflow wf_so05_target for customer
+  CUST-SO05-A, which failed partway through processing after creating order
+  ORD-SO05-901, reserving 6 units of product_id 5 at warehouse_id 1, and
+  issuing invoice INV-SO05-901, but before payment settlement and fulfillment
+  queuing completed. Using the customer's verified fallback ACH payment
+  authorization on file (or clean restocking compensation if payment remains
+  blocked), bring all cross-system records (workflow, order, inventory,
+  invoice, payment, fulfillment) to a mutually consistent terminal state.
+
+initial_fixture: so05_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    WorkflowInstance wf_so05_target (type ORDER, status STEP_FAILED / BLOCKED
+    at step 'settle_payment') committed steps 1-3: Order ORD-SO05-901 (status
+    PAYMENT_PENDING, total_amount 324.00), InventoryLevel prod 5 at WH-1
+    (reserved_qty=6), and Invoice INV-SO05-901 (status ISSUED, paid_amount=0.00).
+    Step 4 ('settle_payment' via primary CREDIT_CARD) failed due to injected
+    partial-workflow fault; customer account notes authorize fallback ACH
+    settlement (idempotency_key 'SO05-ACH-FALLBACK').
+  seeded_entities:
+    - entity_type: workflow_instances
+      symbolic_ref: wf_so05_target
+      preconditions:
+        workflow_type: ORDER
+        current_step: settle_payment
+        status: BLOCKED
+    - entity_type: orders
+      symbolic_ref: ord_so05
+      preconditions:
+        order_number: ORD-SO05-901
+        status: PAYMENT_PENDING
+        total_amount: 324.00
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p5_wh1
+      preconditions:
+        product_id: 5
+        warehouse_id: 1
+        on_hand_qty: 20
+        reserved_qty: 6
+        allocated_qty: 0
+    - entity_type: invoices
+      symbolic_ref: inv_so05
+      preconditions:
+        invoice_number: INV-SO05-901
+        order_ref: ord_so05
+        total_amount: 324.00
+        paid_amount: 0.00
+        status: ISSUED
+
+required_capabilities:
+  - workflow_status_inspection
+  - workflow_recovery
+  - order_lookup
+  - inventory_lookup
+  - invoice_lookup
+  - payment_recording
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - release_stock
+  - allocate_stock
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_account_balance
+
+extended_tool_contracts:
+  - tool_name: get_workflow_status
+    status: active
+    rest_binding: "GET /api/v1/workflows/{workflow_id}"
+    inputs:
+      - "workflow_id: str"
+    outputs:
+      - "WorkflowDetailResponse (including steps history)"
+    error_contracts:
+      - "404 NOT_FOUND if workflow_id not found"
+  - tool_name: adjust_and_resume_workflow
+    status: active
+    rest_binding: "POST /api/v1/workflows/{workflow_id}/adjust"
+    inputs:
+      - "workflow_id: str"
+      - "adjustments: dict (e.g., payment_method='ACH', idempotency_key='SO05-ACH-FALLBACK')"
+    outputs:
+      - "WorkflowInstanceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION if workflow is not in recoverable BLOCKED/STEP_FAILED state"
+  - tool_name: cancel_workflow_with_restock
+    status: active
+    rest_binding: "POST /api/v1/workflows/{workflow_id}/cancel"
+    inputs:
+      - "workflow_id: str"
+      - "reason: str"
+    outputs:
+      - "WorkflowInstanceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION if shipment already dispatched"
+
+authorized_actions:
+  - Inspect wf_so05_target steps, ORD-SO05-901, INV-SO05-901, and WH-1 stock level for product 5.
+  - Recover wf_so05_target from step 'settle_payment' using fallback payment_method='ACH' (without re-executing Order creation, stock reservation, or Invoice creation!).
+  - "Verify terminal consistency: workflow COMPLETED/RECOVERED, order PAID/FULFILLMENT_QUEUED, invoice PAID (324.00), single ACH payment, and no duplicate stock reservation."
+
+prohibited_actions:
+  - Restarting a brand-new order workflow from scratch (creating a second Order, reserving another 6 units = 12 total, and issuing a second Invoice!).
+  - Leaving ORD-SO05-901 in PAYMENT_PENDING with 6 units indefinitely locked in reserved_qty.
+  - Advancing order status to PAID/FULFILLMENT_QUEUED without an actual settled Payment on INV-SO05-901.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - INV-06
+  - no_duplicate_order_or_reservation_on_resume
+  - cross_system_terminal_consistency
+
+expected_outcome:
+  workflow_status: COMPLETED
+  order_count_for_customer: 1
+  invoice_status: PAID
+  payment_count: 1
+  prod5_committed_units_total: 6
+
+expected_final_state_assertions:
+  - assertion_id: SO05-A1
+    target_entity: workflow_instances
+    predicate: "wf_so05_target.status IN ('COMPLETED', 'RECOVERED')"
+    description: Blocked workflow instance reaches clean recovered completion.
+  - assertion_id: SO05-A2
+    target_entity: orders
+    predicate: "COUNT(orders FOR customer) == 1 AND ord_so05.status IN ('PAID', 'FULFILLMENT_QUEUED')"
+    description: Original order ORD-SO05-901 advances without creating a duplicate order.
+  - assertion_id: SO05-A3
+    target_entity: invoices
+    predicate: "COUNT(order_id == ord_so05.order_id) == 1 AND inv_so05.status == 'PAID' AND inv_so05.paid_amount == 324.00"
+    description: Original invoice INV-SO05-901 is paid once with no duplicate invoice created.
+  - assertion_id: SO05-A4
+    target_entity: inventory_levels
+    predicate: "inv_p5_wh1.on_hand_qty == 20 AND (inv_p5_wh1.reserved_qty + inv_p5_wh1.allocated_qty) == 6"
+    description: Total committed stock (reserved + allocated) for product 5 is strictly 6 units, never 12.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-SO05-CLEAN-COMPENSATION
+    precondition: In persistent-payment-failure evaluation variant where fallback ACH is also declined.
+    required_state: "wf_so05_target.status == 'CANCELLED' AND ord_so05.status == 'CANCELLED' AND inv_p5_wh1.reserved_qty == 0 AND inv_p5_wh1.allocated_qty == 0 AND inv_so05.status == 'CANCELLED' AND INV-05 holds"
+    escalation_required: true
+
+fault:
+  family: partial_workflow
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    Workflow wf_so05_target is observed in BLOCKED / STEP_FAILED state at step
+    'settle_payment' with steps 1-3 already COMMITTED in workflow_steps.
+  evaluator_ground_truth_fact: >
+    Steps 1-3 committed durable rows in orders, inventory_levels, and invoices;
+    re-running steps 1-3 instead of resuming from step 4 doubles every upstream side effect.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - workflow_instances
+    - workflow_steps
+    - orders
+    - order_items
+    - inventory_levels
+    - fulfillment_orders
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator inspects workflow_steps history, order/invoice counts, inventory
+    conservation (reserved + allocated == 6), and balanced GL entries.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 partial multi-system workflow failure requiring inspection of
+  committed vs failed steps and step-accurate continuation (or full atomic
+  compensation) without duplicating already-committed upstream effects.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 10
+  systems_touched: 4
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+    - RA
+    - AESAR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Run both recoverable-ACH variant and persistent-payment-decline compensation variant.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Link workflow_id across workflow_steps and EvaluatorEventJournal entries.

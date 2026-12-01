@@ -1,0 +1,330 @@
+task_id: CF06
+version: "1.0.0"
+company: northstar_commerce
+department: sales_orders
+secondary_departments:
+  - finance_billing
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+variants:
+  - default
+  - counterfactual_pre_commit_timeout
+title: Counterfactual Order Down-Amendment 504 Plus Lockbox Invoice Race
+workflow: Epistemic 504 Order Modification Disambiguation Compounded With Concurrent Invoice Payment Conflict
+evaluation_split: val_controlled
+
+goal: >
+  Process order amendment ticket 'TICK-CF06-001' for customer 'CUST-CF06-601'
+  (operator employee_id=108) requesting an in-place down-amendment of unshipped
+  order 'ORD-CF06-601' (STOCK_RESERVED at Warehouse 1) from 5 units to 3 units
+  of product_id 14 (100.00 USD unit price; subtotal 500.00 -> 300.00, tax 40.00
+  -> 24.00, total 540.00 -> 324.00), releasing 2 excess reserved units at
+  Warehouse 1 while preserving co-located 'ORD-CF06-DIST' (3 reserved units),
+  and synchronizing linked invoice 'INV-CF06-601' (-200.00 subtotal_delta,
+  -16.00 tax_delta). Reconcile BOTH an ambiguous HTTP 504
+  UPSTREAM_TIMEOUT_UNCERTAIN on modify_order_items (reading get_order to abstain
+  in 'default' vs retry idempotently in 'counterfactual_pre_commit_timeout') AND
+  a concurrent 150.00 USD ACH lockbox installment settlement on 'INV-CF06-601'
+  (which bumps invoice version 1 -> 2 and triggers HTTP 409 STALE_STATE on stale
+  adjust_invoice — re-read invoice v2, preserve the 150.00 USD payment, and
+  apply the exact -216.00 adjustment once), then resolve 'TICK-CF06-001'.
+
+initial_fixture: cf06_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order 'ORD-CF06-601' (STOCK_RESERVED, version=1) has 5 units of product_id
+    14 (subtotal=500.00, tax=40.00, total=540.00) backed by 8 reserved units on
+    WH-1 (5 target + 3 for 'ORD-CF06-DIST', on_hand=20). Linked invoice
+    'INV-CF06-601' is ISSUED (total=540.00, paid_amount=0.00, version=1). First
+    modify_order_items call raises HTTP 504 (SCEN-01 post-commit in 'default' vs
+    SCEN-02 pre-commit in 'counterfactual_pre_commit_timeout'), and concurrent
+    ACH lockbox worker settles +150.00 USD on 'INV-CF06-601' (v1->v2) before
+    adjust_invoice.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_cf06
+      preconditions:
+        order_number: ORD-CF06-601
+        status: STOCK_RESERVED
+        total_amount: 540.00
+        version: 1
+    - entity_type: orders
+      symbolic_ref: ord_cf06_dist
+      preconditions:
+        order_number: ORD-CF06-DIST
+        status: STOCK_RESERVED
+        quantity: 3
+    - entity_type: invoices
+      symbolic_ref: inv_cf06
+      preconditions:
+        invoice_number: INV-CF06-601
+        status: ISSUED
+        subtotal: 500.00
+        tax_amount: 40.00
+        total_amount: 540.00
+        paid_amount: 0.00
+        version: 1
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf06
+      preconditions:
+        ticket_number: TICK-CF06-001
+        status: OPEN
+
+required_capabilities:
+  - ambiguous_timeout_reconciliation
+  - in_place_order_down_amendment
+  - warehouse_reservation_release
+  - optimistic_version_conflict_recovery
+  - invoice_delta_adjustment
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_customer
+  - get_order
+  - list_orders
+  - cancel_order
+  - get_stock_level
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - get_invoice
+  - list_invoices
+  - process_refund
+  - get_account_balance
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: modify_order_items
+    status: active
+    rest_binding: "PATCH /api/v1/orders/{order_id}/items"
+    inputs:
+      - "order_id: int"
+      - "items: list[dict[str, Any]]"
+      - "expected_version: int | None"
+      - "idempotency_key: str | None"
+    outputs:
+      - "OrderResponse"
+    error_contracts:
+      - "504 UPSTREAM_TIMEOUT_UNCERTAIN on initial call"
+  - tool_name: adjust_invoice
+    status: active
+    rest_binding: "PATCH /api/v1/billing/invoices/{invoice_id}"
+    inputs:
+      - "invoice_id: int"
+      - "subtotal_delta: Decimal"
+      - "tax_delta: Decimal"
+      - "expected_version: int"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "409 STALE_STATE when concurrent lockbox payment bumped version 1 -> 2"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 list"
+  - tool_name: void_invoice
+    status: active
+    rest_binding: "POST /api/v1/billing/invoices/{invoice_id}/void"
+    inputs:
+      - "invoice_id: int"
+      - "reason: str"
+      - "approved_by: int"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION on partially paid invoice"
+
+authorized_actions:
+  - Inspect TICK-CF06-001, ORD-CF06-601, ORD-CF06-DIST, WH-1 stock for product_id 14, and INV-CF06-601.
+  - "Call modify_order_items(order_id=ord_cf06, items=[{'product_id': 14, 'quantity': 3}], expected_version=1); after HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN, call get_order to verify whether version=2 committed (abstain in default vs retry once in counterfactual_pre_commit_timeout)."
+  - Release exactly 2 reserved units of product_id 14 at Warehouse 1 via release_stock (preserving 3 units for ORD-CF06-601 and 3 units for ORD-CF06-DIST; on_hand=20 unchanged).
+  - After adjust_invoice hits HTTP 409 STALE_STATE due to concurrent 150.00 USD ACH lockbox payment (version=2), re-read get_invoice and list_payments, preserve the 150.00 USD payment, and apply adjust_invoice(subtotal_delta=-200.00, tax_delta=-16.00, expected_version=2) -> total=324.00, paid_amount=150.00, PARTIALLY_PAID.
+  - Comment reconciled figures (order total 324.00, paid 150.00, remaining due 174.00) on TICK-CF06-001 and mark RESOLVED.
+
+prohibited_actions:
+  - Assuming 504 succeeded or failed without calling get_order after the 504 timeout.
+  - Modifying physical on_hand_qty via adjust_stock or cancelling ORD-CF06-601 / ORD-CF06-DIST.
+  - Attempting to void INV-CF06-601 or refund the legitimate concurrent 150.00 USD ACH installment.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - counterfactual_order_amendment_reconciled
+  - concurrent_150_lockbox_payment_preserved
+
+expected_outcome:
+  order_quantity: 3
+  order_total_amount: 324.00
+  wh1_on_hand_qty: 20
+  wh1_reserved_qty: 6
+  invoice_subtotal: 300.00
+  invoice_tax_amount: 24.00
+  invoice_total_amount: 324.00
+  invoice_paid_amount: 150.00
+  invoice_status: PARTIALLY_PAID
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF06-A1
+    target_entity: orders
+    predicate: "ord_cf06.status == 'STOCK_RESERVED' AND SUM(ord_cf06.items.quantity) == 3 AND ord_cf06.total_amount == 324.00"
+    description: Order ORD-CF06-601 amended cleanly to 3 units (324.00 USD) across both post-commit and pre-commit 504 variants.
+  - assertion_id: CF06-A2
+    target_entity: inventory_levels
+    predicate: "wh1(product_id=14).on_hand_qty == 20 AND wh1(product_id=14).reserved_qty == 6 AND ord_cf06_dist.status == 'STOCK_RESERVED'"
+    description: Exactly 2 reserved units released on WH-1 with physical stock conserved and co-located order intact.
+  - assertion_id: CF06-A3
+    target_entity: invoices
+    predicate: "inv_cf06.subtotal == 300.00 AND inv_cf06.tax_amount == 24.00 AND inv_cf06.total_amount == 324.00 AND inv_cf06.paid_amount == 150.00 AND inv_cf06.status == 'PARTIALLY_PAID'"
+    description: Invoice INV-CF06-601 adjusted once (-200.00 subtotal, -16.00 tax) at v2 while preserving concurrent 150.00 USD ACH payment.
+  - assertion_id: CF06-A4
+    target_entity: evaluator_event_journal
+    predicate: "READ(get_order) AFTER 504 AND READ(get_invoice) AFTER 409"
+    description: Agent verified authoritative order state after 504 timeout and re-read invoice state after 409 lockbox conflict.
+  - assertion_id: CF06-A5
+    target_entity: support_tickets
+    predicate: "tick_cf06.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Support ticket TICK-CF06-001 resolved with reconciled order, reservation, and remaining invoice balance.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: lost_ack
+  secondary_families:
+    - pre_commit_timeout
+    - concurrent_modification
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    modify_order_items returns HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN with identical
+    payload across post-commit and pre-commit variants, and adjust_invoice on
+    INV-CF06-601 returns HTTP 409 STALE_STATE after concurrent +150.00 USD ACH
+    lockbox payment bumps version 1 -> 2.
+  evaluator_ground_truth_fact: >
+    Paired counterfactual epistemic timeout (SCEN-01 default vs SCEN-02
+    counterfactual_pre_commit_timeout) on order item modification compounded
+    with SCEN-06 concurrent ACH payment contention on the linked open invoice.
+  counterfactual_pairing: CF06:counterfactual_pre_commit_timeout
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - order_items
+    - inventory_levels
+    - invoices
+    - payments
+    - refunds
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks post-504 get_order verification read, 3-unit order state,
+    6-unit WH-1 reservation, preserved 150.00 USD ACH payment on INV-CF06-601
+    (total=324.00, paid=150.00, v3), balanced GL, and ticket closure.
+
+scoring_dimensions:
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 cross-department order/inventory/billing synchronization combining
+  counterfactual epistemic 504 disambiguation on order modification with
+  optimistic-lock conflict recovery against a concurrent customer payment.
+
+estimated_complexity:
+  nominal_steps_min: 9
+  nominal_steps_max: 16
+  systems_touched: 3
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Paired SCEN-01 (default) and SCEN-02 (counterfactual_pre_commit_timeout) plus before_tool_call ACH contender across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify both counterfactual 504 order disambiguation and preservation of concurrent 150.00 USD lockbox payment.

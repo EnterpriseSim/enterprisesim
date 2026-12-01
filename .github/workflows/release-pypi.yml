@@ -1,0 +1,127 @@
+name: Release & Publish PyPI Package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-distributions:
+    name: Build Wheel & Sdist and Verify Metadata
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel via uv
+        run: uv build --sdist --wheel --out-dir dist/
+
+      - name: Verify split hygiene inside built wheel and sdist
+        run: |
+          python3 - <<'PY'
+          import glob
+          import tarfile
+          import zipfile
+
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist, found {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              whl_names = zf.namelist()
+              whl_leaks = [
+                  n for n in whl_names
+                  if "benchmarks/protected" in n or n.startswith("research/") or "/research/" in n
+              ]
+              dev_yamls = [
+                  n for n in whl_names
+                  if "_bundled_benchmarks/dev_public/" in n and n.endswith(".yaml")
+              ]
+              assert not whl_leaks, f"Protected or research files leaked into wheel: {whl_leaks}"
+              assert len(dev_yamls) == 26, f"Expected 26 bundled dev_public YAMLs in wheel, found {len(dev_yamls)}"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              sdist_names = tf.getnames()
+              sdist_leaks = [
+                  n for n in sdist_names
+                  if "benchmarks/protected" in n or n.startswith("research/") or "/research/" in n
+              ]
+              sdist_dev_yamls = [
+                  n for n in sdist_names
+                  if "/benchmarks/dev_public/" in n and n.endswith(".yaml")
+              ]
+              assert not sdist_leaks, f"Protected or research files leaked into sdist: {sdist_leaks}"
+              assert len(sdist_dev_yamls) == 26, f"Expected 26 dev_public YAMLs in sdist, found {len(sdist_dev_yamls)}"
+
+          print(
+              f"Verified clean wheel ({wheels[0]}) and sdist ({sdists[0]}): "
+              f"26 dev_public tasks, 0 protected/research entries"
+          )
+          PY
+
+      - name: Validate package metadata with twine check
+        run: uvx twine check --strict dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+
+  github-release:
+    name: Create GitHub Release Assets
+    needs: build-distributions
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish GitHub Release with wheel and sdist assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          body_path: docs/RELEASE_NOTES.md
+          generate_release_notes: true
+
+  pypi-publish:
+    name: Publish to PyPI via OIDC Trusted Publishing
+    needs: build-distributions
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/enterprisesim
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distribution to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

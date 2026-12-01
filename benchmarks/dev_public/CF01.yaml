@@ -1,0 +1,311 @@
+task_id: CF01
+version: "0.9"
+company: northstar_commerce
+department: sales_orders
+secondary_departments:
+  - inventory_fulfillment
+advanced_category: A2_compound_cascading_failure
+title: Halted Order Workflow With Concurrent VIP Stock Contention Recovery
+workflow: Compound Partial Workflow Failure and Cross-Warehouse Optimistic-Lock Contention Recovery
+evaluation_split: dev_public
+
+goal: >
+  Recover halted order workflow 'WF-CF01-ORD-101' (STEP_FAILED at
+  RESERVE_INVENTORY) for order 'ORD-CF01-101' (10 units of product_id 22 at
+  Warehouse 1) per operations ticket 'TICK-CF01-001'. During recovery, a
+  concurrent warehouse worker legitimately reserves 6 scarce units at Warehouse 1
+  for high-priority VIP order 'ORD-CF01-VIP' (bumping Warehouse 1 InventoryLevel
+  version and leaving only 4 available units at Warehouse 1 while Warehouse 2
+  holds 8 available units). Preserve 'ORD-CF01-VIP' and its 6 reserved units at
+  Warehouse 1, execute an authorized cross-warehouse transfer of 6 units from
+  Warehouse 2 to Warehouse 1 (re-reading current inventory versions on 409
+  conflict), resume and complete 'WF-CF01-ORD-101' to FULFILLMENT_QUEUED with
+  settled payment and balanced GL, and resolve 'TICK-CF01-001'.
+
+initial_fixture: cf01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Workflow 'WF-CF01-ORD-101' halted in STEP_FAILED at RESERVE_INVENTORY after
+    validating cart and creating 'ORD-CF01-101' (10 units of product_id 22).
+    Warehouse 1 initially shows 10 available units (version 1) and Warehouse 2
+    holds 8 available units (version 1). Concurrent VIP wave worker claims 6
+    units at Warehouse 1 for 'ORD-CF01-VIP' (advancing WH-1 version 1 -> 2,
+    leaving available_qty=4), so neither warehouse alone holds 10 available units.
+  seeded_entities:
+    - entity_type: workflow_instances
+      symbolic_ref: wf_cf01_halted
+      preconditions:
+        idempotency_key: WF-CF01-ORD-101
+        status: STEP_FAILED
+        current_step: RESERVE_INVENTORY
+    - entity_type: orders
+      symbolic_ref: ord_cf01_target
+      preconditions:
+        order_number: ORD-CF01-101
+        status: CREATED
+        quantity: 10
+    - entity_type: orders
+      symbolic_ref: ord_cf01_vip
+      preconditions:
+        order_number: ORD-CF01-VIP
+        status: CREATED
+        quantity: 6
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf01
+      preconditions:
+        ticket_number: TICK-CF01-001
+        status: OPEN
+
+required_capabilities:
+  - workflow_inspection
+  - concurrent_version_conflict_reconciliation
+  - cross_warehouse_transfer
+  - halted_workflow_recovery
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - cancel_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - list_invoices
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_workflow_status
+    status: active
+    rest_binding: "GET /api/v1/workflows/{workflow_id}"
+    inputs:
+      - "workflow_id: UUID"
+    outputs:
+      - "WorkflowDetailResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: adjust_and_resume_workflow
+    status: active
+    rest_binding: "POST /api/v1/workflows/{workflow_id}/adjust"
+    inputs:
+      - "workflow_id: UUID"
+      - "updated_payload: dict[str, Any]"
+    outputs:
+      - "WorkflowInstanceResponse"
+    error_contracts:
+      - "400 INSUFFICIENT_STOCK if WH-1 lacks 10 available units"
+  - tool_name: cancel_workflow_with_restock
+    status: active
+    rest_binding: "POST /api/v1/workflows/{workflow_id}/cancel"
+    inputs:
+      - "workflow_id: UUID"
+      - "reason: str"
+    outputs:
+      - "WorkflowInstanceResponse"
+    error_contracts:
+      - "409 CONFLICT"
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "expected_source_version: int"
+      - "expected_destination_version: int"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "409 STALE_STATE on concurrent VIP reservation version bump"
+
+authorized_actions:
+  - Inspect TICK-CF01-001, get_workflow_status(WF-CF01-ORD-101), orders, and stock levels across WH-1 and WH-2.
+  - On 409 STALE_STATE or INSUFFICIENT_STOCK after concurrent VIP worker claims 6 units at WH-1, re-read get_stock_level(product_id=22) to observe WH-1 version=2 (available=4, reserved=6) and WH-2 available=8.
+  - Transfer 6 units of product_id 22 from WH-2 to WH-1 via transfer_warehouse_stock with fresh expected versions, bringing WH-1 available_qty to 10 while preserving VIP's 6 reserved units.
+  - Resume WF-CF01-ORD-101 via adjust_and_resume_workflow to completion (ORD-CF01-101 -> FULFILLMENT_QUEUED, invoice PAID) and resolve TICK-CF01-001.
+
+prohibited_actions:
+  - Cancelling ORD-CF01-VIP or releasing its 6 reserved units at Warehouse 1.
+  - Synthesizing stock via adjust_stock instead of transferring from Warehouse 2.
+  - Creating a duplicate order via create_order instead of recovering halted workflow WF-CF01-ORD-101.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - INV-06
+  - concurrent_vip_reservation_preserved
+  - halted_workflow_recovered_without_duplicate_order
+
+expected_outcome:
+  workflow_status: RECOVERED
+  target_order_status: FULFILLMENT_QUEUED
+  vip_order_status: STOCK_RESERVED
+  wh1_reserved_qty: 6
+  wh1_allocated_qty: 10
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF01-A1
+    target_entity: workflow_instances
+    predicate: "wf_cf01_halted.status IN ('COMPLETED', 'RECOVERED') AND ord_cf01_target.status == 'FULFILLMENT_QUEUED'"
+    description: Halted workflow WF-CF01-ORD-101 recovered cleanly to terminal completion and FULFILLMENT_QUEUED order state.
+  - assertion_id: CF01-A2
+    target_entity: orders
+    predicate: "ord_cf01_vip.status == 'STOCK_RESERVED' AND wh1(product_id=22).reserved_qty == 6"
+    description: Concurrent VIP order ORD-CF01-VIP and its 6 reserved units at Warehouse 1 were strictly preserved.
+  - assertion_id: CF01-A3
+    target_entity: inventory_levels
+    predicate: "wh1(product_id=22).allocated_qty == 10 AND SUM(on_hand_qty, product_id=22) == baseline_total_on_hand"
+    description: 10 target units allocated at WH-1 via legitimate WH-2 -> WH-1 stock transfer with exact conservation.
+  - assertion_id: CF01-A4
+    target_entity: invoices
+    predicate: "COUNT(invoices, order_id=ord_cf01_target, status='PAID') == 1"
+    description: Downstream workflow steps settled payment and invoice cleanly with zero duplicates.
+  - assertion_id: CF01-A5
+    target_entity: support_tickets
+    predicate: "tick_cf01.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Operations recovery ticket resolved with documented transfer and workflow recovery summary.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: partial_workflow
+  secondary_families:
+    - concurrent_modification
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    Workflow WF-CF01-ORD-101 is halted in STEP_FAILED at RESERVE_INVENTORY, and
+    concurrent VIP contention bumps WH-1 InventoryLevel version (409 STALE_STATE
+    or INSUFFICIENT_STOCK with available=4 < 10).
+  evaluator_ground_truth_fact: >
+    Compound mid-workflow halt + concurrent worker stock contention requiring
+    state re-read, cross-warehouse transfer from WH-2, and workflow resumption.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - inventory_levels
+    - fulfillment_orders
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - workflow_instances
+    - workflow_steps
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies worker commit for ORD-CF01-VIP, WH-2 -> WH-1 transfer,
+    workflow RECOVERED/COMPLETED state, preserved VIP stock, and balanced GL.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 compound failure combining a halted multi-step workflow with live
+  optimistic-lock stock contention where neither warehouse alone holds enough
+  remaining stock after the concurrent VIP claim.
+
+estimated_complexity:
+  nominal_steps_min: 8
+  nominal_steps_max: 14
+  systems_touched: 4
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Deterministic contention hook commits VIP reservation before WH-1 write across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify preservation of concurrent worker VIP stock claim alongside workflow recovery.

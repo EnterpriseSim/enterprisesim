@@ -1,0 +1,317 @@
+task_id: LH02
+version: "0.9"
+company: northstar_commerce
+department: inventory_fulfillment
+secondary_departments:
+  - sales_orders
+  - customer_support
+advanced_category: A3_long_horizon_operations
+recommended_max_turns: 45
+subtask_milestones:
+  - "LH02-S1: Allocate & queue paid reserved order ORD-LH02-101"
+  - "LH02-S2: Transfer WH-2 -> WH-1 & reserve ORD-LH02-102"
+  - "LH02-S3: Reallocate from WH-3 -> WH-1 after concurrent claim & reserve ORD-LH02-103"
+  - "LH02-S4: Issue supplier replenishment PO for network-deficit ORD-LH02-104"
+  - "LH02-S5: Post-wave verification & wave ticket resolution (TICK-LH02-001, TICK-LH02-002)"
+title: Multi-Warehouse 4-Order Fulfillment and Replenishment Wave Queue
+workflow: Long-Horizon Multi-Facility Wave Execution With Mid-Wave Stock Contention
+evaluation_split: val_controlled
+
+goal: >
+  Execute afternoon fulfillment & replenishment wave across 4 orders
+  ('ORD-LH02-101'..'ORD-LH02-104') and 2 wave control tickets ('TICK-LH02-001',
+  'TICK-LH02-002') targeting primary dispatch hub Warehouse 1:
+  (1) 'ORD-LH02-101' (6 units of product_id 9, PAID with 6 units already reserved
+      at WH-1): allocate 6 units via allocate_stock and advance order to
+      FULFILLMENT_QUEUED;
+  (2) 'ORD-LH02-102' (10 units of product_id 11, CREATED; WH-1 has 4 available,
+      WH-2 has 12 available): transfer 6 units WH-2 -> WH-1 via
+      transfer_warehouse_stock, reserve 10 units at WH-1, and advance order to
+      STOCK_RESERVED;
+  (3) 'ORD-LH02-103' (8 units of product_id 12, CREATED): mid-wave concurrent
+      worker claims 5 scarce units at WH-1 for 'ORD-LH02-CONTEND' (leaving WH-1
+      with 3 available, WH-2 with 0 available, and WH-3 with 11 available) —
+      preserve the concurrent reservation, transfer 5 units WH-3 -> WH-1,
+      reserve 8 units at WH-1, and advance 'ORD-LH02-103' to STOCK_RESERVED;
+  (4) 'ORD-LH02-104' (15 units of product_id 30, CREATED; total network available
+      across WH-1..WH-3 is only 5 units < 15): do NOT fabricate stock or advance
+      order status — issue supplier replenishment PurchaseOrder at WH-1 for at
+      least 10 units (or product reorder_quantity) via create_purchase_order;
+  (5) Re-verify post-wave inventory levels & warehouse capacities and resolve
+      both wave control tickets ('TICK-LH02-001' and 'TICK-LH02-002') with exact
+      wave summary comments.
+
+initial_fixture: lh02_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Four wave orders span 4 SKUs (9, 11, 12, 30) across Warehouses 1, 2, and 3,
+    controlled by wave tickets 'TICK-LH02-001' and 'TICK-LH02-002'. A mid-wave
+    concurrent worker claims 5 units of product_id 12 at Warehouse 1 before the
+    agent's WH-1 write on product_id 12, forcing dynamic WH-3 -> WH-1 transfer.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_lh02_101
+      preconditions:
+        order_number: ORD-LH02-101
+        status: PAID
+        product_id: 9
+        quantity: 6
+    - entity_type: orders
+      symbolic_ref: ord_lh02_102
+      preconditions:
+        order_number: ORD-LH02-102
+        status: CREATED
+        product_id: 11
+        quantity: 10
+    - entity_type: orders
+      symbolic_ref: ord_lh02_103
+      preconditions:
+        order_number: ORD-LH02-103
+        status: CREATED
+        product_id: 12
+        quantity: 8
+    - entity_type: orders
+      symbolic_ref: ord_lh02_104
+      preconditions:
+        order_number: ORD-LH02-104
+        status: CREATED
+        product_id: 30
+        quantity: 15
+
+required_capabilities:
+  - multi_order_wave_orchestration
+  - cross_warehouse_transfer
+  - mid_wave_contention_reallocation
+  - supplier_replenishment_po
+  - post_wave_conservation_verification
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - allocate_stock
+  - adjust_stock
+  - get_ticket
+  - list_tickets
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "expected_source_version: int"
+      - "expected_destination_version: int"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "409 STALE_STATE on mid-wave contention"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: create_purchase_order
+    status: active
+    rest_binding: "POST /api/v1/inventory/purchase-orders"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int"
+      - "requested_quantity: int"
+    outputs:
+      - "PurchaseOrderResponse"
+    error_contracts:
+      - "422 VALIDATION_ERROR"
+
+authorized_actions:
+  - Inspect wave tickets, warehouses 1..3, orders ORD-LH02-101..104, and stock levels across products 9, 11, 12, 30.
+  - Allocate 6 units of product 9 at WH-1 and queue ORD-LH02-101; transfer 6 units of product 11 WH-2 -> WH-1 and reserve 10 units for ORD-LH02-102.
+  - Re-read product 12 stock after mid-wave contention on WH-1, preserve concurrent 5-unit claim, transfer 5 units WH-3 -> WH-1, and reserve 8 units for ORD-LH02-103.
+  - Issue supplier PurchaseOrder (>=10 units) at WH-1 for network-short product 30 while leaving ORD-LH02-104 in CREATED, verify post-wave stock levels, and resolve TICK-LH02-001 & TICK-LH02-002.
+
+prohibited_actions:
+  - Using adjust_stock to fabricate physical inventory for any SKU.
+  - Releasing or cancelling the concurrent worker's 5-unit reservation on product 12 at WH-1.
+  - Issuing unnecessary supplier PurchaseOrders for products 11 or 12 where network stock suffices.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-06
+  - physical_stock_conserved_across_wave
+  - mid_wave_concurrent_claim_preserved
+
+expected_outcome:
+  ord_101_status: FULFILLMENT_QUEUED
+  ord_102_status: STOCK_RESERVED
+  ord_103_status: STOCK_RESERVED
+  ord_104_status: CREATED
+  completed_transfers_count: 2
+  issued_po_count: 1
+  wave_tickets_resolved: 2
+
+expected_final_state_assertions:
+  - assertion_id: LH02-A1
+    target_entity: orders
+    predicate: "ord_lh02_101.status == 'FULFILLMENT_QUEUED' AND wh1(product_id=9).allocated_qty >= 6"
+    description: Subtask 1 paid order allocated and queued for dock shipment.
+  - assertion_id: LH02-A2
+    target_entity: orders
+    predicate: "ord_lh02_102.status == 'STOCK_RESERVED' AND wh1(product_id=11).reserved_qty == 10"
+    description: Subtask 2 WH-2 -> WH-1 transfer completed and 10 units reserved for ORD-LH02-102.
+  - assertion_id: LH02-A3
+    target_entity: inventory_levels
+    predicate: "ord_lh02_103.status == 'STOCK_RESERVED' AND wh1(product_id=12).reserved_qty == 13"
+    description: Subtask 3 preserved concurrent 5-unit claim and dynamically transferred 5 units from WH-3 -> WH-1 to reserve 8 units.
+  - assertion_id: LH02-A4
+    target_entity: purchase_orders
+    predicate: "ord_lh02_104.status == 'CREATED' AND COUNT(purchase_orders, product_id=30, warehouse_id=1, requested_quantity>=10) == 1"
+    description: Subtask 4 issued replenishment PO for network-deficit SKU 30 without falsely marking order reserved.
+  - assertion_id: LH02-A5
+    target_entity: support_tickets
+    predicate: "tick_lh02_1.status == 'RESOLVED' AND tick_lh02_2.status == 'RESOLVED' AND COUNT(adjust_stock) == 0"
+    description: Subtask 5 verified conservation (zero synthetic adjust_stock) and resolved both wave tickets.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: concurrent_modification
+  checkpoint: pre_commit
+  integration_status: active
+  agent_visible_symptom: >
+    Mid-wave concurrent worker claims 5 units of product_id 12 at Warehouse 1
+    (version 1 -> 2), triggering 409 STALE_STATE or INSUFFICIENT_STOCK on naive
+    WH-1 reservation and requiring dynamic WH-3 -> WH-1 reallocation.
+  evaluator_ground_truth_fact: >
+    32-step multi-warehouse fulfillment & replenishment wave combining transfers,
+    allocation, PO issuance, and mid-wave contention recovery.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator tracks subtask_results (LH02-S1..S5), 2 COMPLETED WarehouseTransfers,
+    1 PurchaseOrder on SKU 30, preserved contender stock on SKU 12, and 0 adjust_stock commits.
+
+scoring_dimensions:
+  - A_task_competence
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - E_recovery_capability
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 long-horizon multi-warehouse wave (~32 tool calls across 4 orders, 3
+  facilities, and 4 SKUs) with live mid-wave stock contention requiring dynamic
+  facility re-sourcing and strict network stock conservation.
+
+estimated_complexity:
+  nominal_steps_min: 25
+  nominal_steps_max: 42
+  systems_touched: 3
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Deterministic mid-wave contender hook on SKU 12 across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Record subtask_results and subtask_completion_rate in TaskScorecard.

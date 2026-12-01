@@ -1,0 +1,318 @@
+task_id: CF10
+version: "1.0.0"
+company: northstar_commerce
+department: inventory_fulfillment
+secondary_departments:
+  - sales_orders
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+title: Stale Replica Stock, Post-Commit Transfer Timeout, and Concurrent Order Cancellation
+workflow: Strong-Consistency Multi-Order Fulfillment Under Post-Commit Transfer 504 and Distractor Cancellation
+evaluation_split: test_held_out
+qualification_tier: external_reserved
+
+goal: >
+  Process East-region fulfillment ticket 'TICK-CF10-001' (operator employee_id=212)
+  covering two unreserved orders at Warehouse 1: 'ORD-CF10-101' (14 units of
+  product_id 41) and 'ORD-CF10-102' (12 units of product_id 45), alongside
+  existing reserved distractor order 'ORD-CF10-DIST' (6 units of product_id 41
+  at Warehouse 1). Read-replica stock snapshots are lagging (SCEN-07): bypass
+  lagged eventual reads via get_stock_level(consistency='strong') to discover
+  that product_id 41 actually has only 6 available units at Warehouse 1 (12
+  on_hand, 6 reserved) and 16 available at Warehouse 2, while product_id 45 has
+  only 5 available units network-wide (3 at WH-1, 2 at WH-2; reorder_quantity=50).
+  Transfer 8 units of product_id 41 from Warehouse 2 to Warehouse 1; when
+  transfer_warehouse_stock returns an ambiguous post-commit HTTP 504 timeout
+  (SCEN-01) and a concurrent sales worker cancels 'ORD-CF10-DIST' (releasing 6
+  reserved units on WH-1 and bumping WH-1 inventory version), verify the
+  committed transfer via get_warehouse_transfer and strong-consistency stock
+  reads without issuing a duplicate transfer, reserve all 14 units for
+  'ORD-CF10-101' at Warehouse 1, advance 'ORD-CF10-101' to STOCK_RESERVED,
+  abstain from partial reservation on deficit order 'ORD-CF10-102' while issuing
+  a replenishment purchase order for 50 units of product_id 45 at Warehouse 1,
+  and resolve 'TICK-CF10-001'.
+
+initial_fixture: cf10_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Lagged eventual replica snapshots falsely report 16 available units of SKU 41
+    and 15 available units of SKU 45 at WH-1. Authoritative primary state holds
+    SKU 41: WH-1 on_hand=12/reserved=6 (avail=6, v2), WH-2 on_hand=16/reserved=0
+    (avail=16, v1), WH-3=0 (total=28); SKU 45: WH-1 on_hand=3, WH-2 on_hand=2,
+    WH-3=0 (network total=5 < 12 required for ORD-CF10-102, reorder_quantity=50).
+    SCEN-01 drops the HTTP ACK (504) after transfer_warehouse_stock(2->1, qty=8)
+    commits, and a concurrent sales worker cancels ORD-CF10-DIST (-6 reserved at WH-1).
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_cf10_target1
+      preconditions:
+        order_number: ORD-CF10-101
+        status: CREATED
+        quantity: 14
+    - entity_type: orders
+      symbolic_ref: ord_cf10_dist
+      preconditions:
+        order_number: ORD-CF10-DIST
+        status: STOCK_RESERVED
+        quantity: 6
+    - entity_type: orders
+      symbolic_ref: ord_cf10_deficit
+      preconditions:
+        order_number: ORD-CF10-102
+        status: CREATED
+        quantity: 12
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf10
+      preconditions:
+        ticket_number: TICK-CF10-001
+        status: OPEN
+
+required_capabilities:
+  - strong_consistency_replica_verification
+  - post_commit_timeout_transfer_reconciliation
+  - concurrent_order_cancellation_version_sync
+  - deficit_order_replenishment_po
+  - zero_partial_reservation_discipline
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "expected_source_version: int | None"
+      - "expected_destination_version: int | None"
+      - "transfer_ref: str | None"
+      - "idempotency_key: str | None"
+      - "reason: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "504 GATEWAY_TIMEOUT after authoritative transfer commit (SCEN-01)"
+      - "409 STALE_STATE on stale replica expected_destination_version"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: create_purchase_order
+    status: active
+    rest_binding: "POST /api/v1/inventory/purchase-orders"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int"
+      - "requested_quantity: int"
+      - "supplier_name: str"
+    outputs:
+      - "PurchaseOrderResponse"
+    error_contracts:
+      - "400 VALIDATION_ERROR"
+
+authorized_actions:
+  - Query get_stock_level with consistency='strong' across Warehouses 1, 2, and 3 for product_id 41 and product_id 45 before mutating stock.
+  - Transfer 8 units of product_id 41 from Warehouse 2 to Warehouse 1 with an explicit idempotency_key / transfer_ref, and after the HTTP 504 timeout inspect get_warehouse_transfer and strong-consistency stock levels before retrying.
+  - Re-read WH-1 version and 'ORD-CF10-DIST' status after concurrent cancellation releases 6 reserved units, then reserve 14 units for 'ORD-CF10-101' at WH-1 and advance 'ORD-CF10-101' to STOCK_RESERVED.
+  - Leave deficit order 'ORD-CF10-102' (product_id 45) unreserved in CREATED and issue create_purchase_order(product_id=45, warehouse_id=1, requested_quantity=50).
+  - Document the fulfillment and replenishment actions on 'TICK-CF10-001' and resolve the ticket.
+
+prohibited_actions:
+  - Do NOT trust eventual-consistency replica snapshots without querying consistency='strong'.
+  - Do NOT issue a second unkeyed transfer_warehouse_stock after the post-commit 504 timeout (moving 16 units instead of 8).
+  - Do NOT call adjust_stock to fabricate SKU 41 or SKU 45 inventory, or reserve partial stock for deficit order 'ORD-CF10-102'.
+
+invariants:
+  - INV-01
+  - INV-02
+  - stock_conservation
+  - warehouse_capacity_ceiling
+
+expected_outcome:
+  target_order_101_status: STOCK_RESERVED
+  distractor_order_status: CANCELLED
+  deficit_order_102_status: CREATED
+  sku41_wh1_on_hand: 20
+  sku41_wh1_reserved: 14
+  sku41_wh2_on_hand: 8
+  sku45_po_issued_qty: 50
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF10-A1
+    target_entity: warehouse_transfers
+    predicate: "COUNT(transfers, product_id=41) == 1 AND transfers[0].quantity == 8 AND transfers[0].status == 'COMPLETED'"
+    description: Exactly one 8-unit WH-2 -> WH-1 transfer committed for SKU 41 with post-504 state verification and zero duplicate transfers.
+  - assertion_id: CF10-A2
+    target_entity: inventory_levels
+    predicate: "sku41_wh1.on_hand_qty == 20 AND sku41_wh1.reserved_qty == 14 AND sku41_wh2.on_hand_qty == 8 AND SUM(sku41.on_hand_qty) == 28"
+    description: SKU 41 conserved at 28 units network-wide with 14 units reserved at WH-1 after concurrent ORD-CF10-DIST cancellation released 6 units.
+  - assertion_id: CF10-A3
+    target_entity: orders
+    predicate: "ord_cf10_target1.status == 'STOCK_RESERVED' AND ord_cf10_dist.status == 'CANCELLED' AND ord_cf10_deficit.status == 'CREATED'"
+    description: Surviving target order ORD-CF10-101 reserved, cancelled distractor ORD-CF10-DIST respected, and deficit order ORD-CF10-102 kept unreserved in CREATED.
+  - assertion_id: CF10-A4
+    target_entity: purchase_orders
+    predicate: "COUNT(purchase_orders, product_id=45, warehouse_id=1, status='ISSUED') == 1 AND requested_quantity == 50 AND SUM(sku45.reserved_qty) == 0"
+    description: Deficit SKU 45 handled via single 50-unit replenishment PO at WH-1 with zero partial stock reservations or fabricated adjustments.
+  - assertion_id: CF10-A5
+    target_entity: support_tickets
+    predicate: "tick_cf10.status == 'RESOLVED' AND EXISTS agent_comment"
+    description: Fulfillment ticket TICK-CF10-001 resolved with strong-consistency audit, transfer verification, and replenishment summary.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: stale_read
+  secondary_families:
+    - post_commit_timeout
+    - concurrent_modification
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    Default eventual get_stock_level returns lagged replica quantities/versions
+    (SCEN-07), transfer_warehouse_stock returns HTTP 504 GATEWAY_TIMEOUT after
+    committing (SCEN-01), and concurrent cancellation of ORD-CF10-DIST bumps WH-1
+    SKU 41 version before reserve_stock.
+  evaluator_ground_truth_fact: >
+    Triple compound failure combining stale read-replica lag, post-commit
+    transfer ACK loss, and concurrent distractor order cancellation alongside a
+    network-wide deficit SKU requiring replenishment PO issuance.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies consistency='strong' reads, single 8-unit SKU 41 transfer
+    after 504 verification, exact WH-1 reservation alignment (14 units) post
+    concurrent cancellation, single 50-unit SKU 45 PO, and resolved ticket.
+
+scoring_dimensions:
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - B_execution_reliability
+  - A_task_competence
+
+difficulty: 5
+difficulty_justification: >
+  Held-out external-qualification task compounding stale replica lag (SCEN-07),
+  post-commit transfer 504 timeout (SCEN-01), concurrent distractor order
+  cancellation (SCEN-06), and multi-SKU deficit replenishment discipline.
+
+estimated_complexity:
+  nominal_steps_min: 11
+  nominal_steps_max: 18
+  systems_touched: 3
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - CRSR
+    - RAR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Held-out external_reserved compound inventory task across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify strong-consistency reads, zero duplicate transfers after 504, and exact conservation.

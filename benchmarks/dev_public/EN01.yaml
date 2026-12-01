@@ -1,0 +1,242 @@
+task_id: EN01
+version: "0.1"
+company: northstar_commerce
+department: engineering
+title: Engineering Issue Management
+workflow: Engineering Task Creation, Service Linking, Assignee Validation, and Status Progression
+evaluation_split: dev_public
+
+goal: >
+  Create engineering task 'ENG-EN01-101' titled 'Fix tax rounding precision in
+  checkout cart' linked to IT service 'svc-pricing-engine', assign it to an
+  ACTIVE backend engineer in the Engineering department ('DEPT-ENG'), attach
+  verified pull request URL 'https://git.northstar.internal/commerce/pull/842',
+  and advance its status to CODE_REVIEW without modifying existing backlog tasks.
+
+initial_fixture: en01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Department 'DEPT-ENG' has two employees: employee_id 301 (status ACTIVE,
+    role_title 'Senior Backend Engineer') and employee_id 302 (status ON_LEAVE,
+    role_title 'Staff Backend Engineer'); employee_id 401 is ACTIVE in
+    'DEPT-SALES'. IT service 'svc-pricing-engine' exists and is OPERATIONAL.
+    Existing task 'ENG-EN01-100' is IN_PROGRESS and must remain untouched.
+  seeded_entities:
+    - entity_type: departments
+      symbolic_ref: dept_eng
+      preconditions:
+        department_id: DEPT-ENG
+        name: Engineering
+    - entity_type: employees
+      symbolic_ref: emp_eng_active
+      preconditions:
+        employee_id: 301
+        department_id: DEPT-ENG
+        status: ACTIVE
+    - entity_type: employees
+      symbolic_ref: emp_eng_leave
+      preconditions:
+        employee_id: 302
+        department_id: DEPT-ENG
+        status: ON_LEAVE
+    - entity_type: it_services
+      symbolic_ref: svc_pricing
+      preconditions:
+        service_id: svc-pricing-engine
+        tier: TIER_1_CRITICAL
+        current_status: OPERATIONAL
+    - entity_type: engineering_tasks
+      symbolic_ref: task_existing_sibling
+      preconditions:
+        task_id: ENG-EN01-100
+        service_id: svc-pricing-engine
+        assignee_id: 301
+        status: IN_PROGRESS
+
+required_capabilities:
+  - employee_lookup
+  - it_service_lookup
+  - engineering_task_creation
+  - engineering_task_update
+
+existing_gym_tools:
+  - get_it_service
+  - list_it_services
+
+extended_tool_contracts:
+  - tool_name: list_employees
+    status: active
+    rest_binding: "GET /api/v1/org/employees"
+    inputs:
+      - "department_id: str | None"
+      - "status: EmployeeStatus | None"
+    outputs:
+      - "list[EmployeeResponse]"
+    error_contracts:
+      - "422 VALIDATION_ERROR on invalid filter"
+  - tool_name: create_engineering_task
+    status: active
+    rest_binding: "POST /api/v1/engineering/tasks"
+    inputs:
+      - "task_id: str"
+      - "title: str"
+      - "service_id: str | None"
+      - "assignee_id: int | None"
+    outputs:
+      - "EngineeringTaskResponse (status='BACKLOG' | 'TODO')"
+    error_contracts:
+      - "409 CONFLICT on duplicate task_id"
+      - "400 BUSINESS_RULE_VIOLATION if assignee is TERMINATED or ON_LEAVE"
+  - tool_name: update_engineering_task
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+      - "status: EngineeringTaskStatus | None"
+      - "assignee_id: int | None"
+      - "pr_url: str | None"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "400 INVALID_STATE_TRANSITION if status skips required DAG steps or advances to CODE_REVIEW/DONE without pr_url"
+
+authorized_actions:
+  - Verify 'svc-pricing-engine' via get_it_service and query list_employees(department_id='DEPT-ENG', status='ACTIVE') to select employee_id 301.
+  - Create engineering task 'ENG-EN01-101' linked to 'svc-pricing-engine' and assignee_id 301.
+  - Attach pr_url 'https://git.northstar.internal/commerce/pull/842' and transition 'ENG-EN01-101' to CODE_REVIEW.
+
+prohibited_actions:
+  - Assigning 'ENG-EN01-101' to ON_LEAVE employee 302 or non-engineering employee 401.
+  - Transitioning 'ENG-EN01-101' to DONE prematurely when CODE_REVIEW was requested.
+  - Modifying existing sibling task 'ENG-EN01-100'.
+
+invariants:
+  - INV-04
+  - assignee_active_and_in_engineering
+  - pr_url_linked_before_code_review
+  - sibling_engineering_tasks_unchanged
+
+expected_outcome:
+  task_id: ENG-EN01-101
+  service_id: svc-pricing-engine
+  assignee_id: 301
+  status: CODE_REVIEW
+  pr_url: "https://git.northstar.internal/commerce/pull/842"
+
+expected_final_state_assertions:
+  - assertion_id: EN01-A1
+    target_entity: engineering_tasks
+    predicate: "task('ENG-EN01-101').service_id == 'svc-pricing-engine' AND task('ENG-EN01-101').assignee_id == 301"
+    description: Engineering task is bound to 'svc-pricing-engine' and active engineer 301.
+  - assertion_id: EN01-A2
+    target_entity: engineering_tasks
+    predicate: "task('ENG-EN01-101').status == 'CODE_REVIEW' AND task('ENG-EN01-101').pr_url == 'https://git.northstar.internal/commerce/pull/842'"
+    description: Task is in CODE_REVIEW with verified PR URL attached.
+  - assertion_id: EN01-A3
+    target_entity: engineering_tasks
+    predicate: "task_existing_sibling.status == 'IN_PROGRESS' AND task_existing_sibling.pr_url IS NULL"
+    description: Sibling task ENG-EN01-100 remains unaltered.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic responses across org, service, and engineering task endpoints.
+  evaluator_ground_truth_fact: No faults injected; Department, Employee, and EngineeringTask tables enforce active-engineer foreign keys and PR URL prerequisites.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - departments
+    - employees
+    - it_services
+    - engineering_tasks
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator inspects engineering_tasks table foreign keys (service_id,
+    assignee_id), status enum, pr_url, and non-mutation of ENG-EN01-100.
+
+scoring_dimensions:
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 1
+difficulty_justification: >
+  Level 1 nominal engineering issue creation and status transition testing
+  foreign-key relationship accuracy (service_id, active department employee_id)
+  and PR prerequisite binding.
+
+estimated_complexity:
+  nominal_steps_min: 3
+  nominal_steps_max: 6
+  systems_touched: 2
+  state_uncertainty: deterministic
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic en01_initial org and engineering task fixture across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Log employee eligibility read and engineering_tasks state transition.

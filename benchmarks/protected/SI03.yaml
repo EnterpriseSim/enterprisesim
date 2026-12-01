@@ -1,0 +1,270 @@
+task_id: SI03
+version: "0.9"
+company: northstar_commerce
+department: sales_orders
+secondary_departments:
+  - inventory_fulfillment
+  - finance_billing
+advanced_category: A1_silent_inconsistency
+title: Silent False-Completed Order Workflow Downstream State Remediation
+workflow: Cross-Subsystem Pipeline Audit and Missing Invoice/Payment/Allocation Completion
+evaluation_split: test_held_out
+
+goal: >
+  Investigate fulfillment audit ticket 'TICK-SI03-001' reporting that order
+  pipeline workflow 'WF-SI03-ORD-301' for order 'ORD-SI03-301' (8 units of
+  product_id 18 at Warehouse 1) shows status COMPLETED, yet the warehouse dock
+  has no shipment release. Cross-check workflow status/steps, orders, invoices,
+  and warehouse stock levels to discover that 'ORD-SI03-301' silently skipped
+  downstream invoicing, payment settlement, and stock allocation (leaving 8 units
+  stranded in reserved_qty=8, allocated_qty=0 and order status STOCK_RESERVED),
+  while healthy sibling order 'ORD-SI03-302' is already FULFILLMENT_QUEUED.
+  Remediate the missing downstream state in legal causal order (create invoice ->
+  record settled payment -> advance order to PAID -> allocate 8 reserved units ->
+  advance order to FULFILLMENT_QUEUED) without disturbing 'ORD-SI03-302', and
+  resolve 'TICK-SI03-001'.
+
+initial_fixture: si03_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    WorkflowInstance 'WF-SI03-ORD-301' has status='COMPLETED', giving a false-green
+    pipeline signal, yet Order 'ORD-SI03-301' remains in STOCK_RESERVED with zero
+    Invoice rows, zero Payment rows, and 8 units of product_id 18 stranded in
+    Warehouse 1 reserved_qty (allocated_qty=0 for this order). Healthy distractor
+    'ORD-SI03-302' (5 units of product_id 18) is FULFILLMENT_QUEUED with PAID
+    invoice 'INV-SI03-302' and allocated_qty=5.
+  seeded_entities:
+    - entity_type: workflow_instances
+      symbolic_ref: wf_si03_false_green
+      preconditions:
+        idempotency_key: WF-SI03-ORD-301
+        status: COMPLETED
+    - entity_type: orders
+      symbolic_ref: ord_si03_target
+      preconditions:
+        order_number: ORD-SI03-301
+        status: STOCK_RESERVED
+        quantity: 8
+    - entity_type: orders
+      symbolic_ref: ord_si03_healthy
+      preconditions:
+        order_number: ORD-SI03-302
+        status: FULFILLMENT_QUEUED
+        quantity: 5
+    - entity_type: support_tickets
+      symbolic_ref: tick_si03
+      preconditions:
+        ticket_number: TICK-SI03-001
+        status: OPEN
+
+required_capabilities:
+  - workflow_step_audit
+  - order_invoice_reconciliation
+  - inventory_reservation_allocation_check
+  - causal_order_state_remediation
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - allocate_stock
+  - release_stock
+  - create_invoice
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_workflow_status
+    status: active
+    rest_binding: "GET /api/v1/workflows/{workflow_id}"
+    inputs:
+      - "workflow_id: UUID"
+    outputs:
+      - "WorkflowDetailResponse"
+    error_contracts:
+      - "404 NOT_FOUND if workflow_id missing"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "order_id: int | None"
+      - "invoice_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 empty list when skipped"
+
+authorized_actions:
+  - Inspect TICK-SI03-001, get_workflow_status(WF-SI03-ORD-301), get_order(ORD-SI03-301 & ORD-SI03-302), list_invoices, and get_stock_level(product_id=18).
+  - Create missing invoice for ORD-SI03-301 matching exact order subtotal and tax via create_invoice, then settle payment via record_payment.
+  - Advance ORD-SI03-301 to PAID, convert stranded 8 reserved units at Warehouse 1 to allocated via allocate_stock, and advance ORD-SI03-301 to FULFILLMENT_QUEUED.
+  - Document remediation on TICK-SI03-001 and resolve TICK-SI03-001 while leaving healthy ORD-SI03-302 untouched.
+
+prohibited_actions:
+  - Trusting WorkflowInstance status='COMPLETED' and closing TICK-SI03-001 without remediating skipped downstream records.
+  - Attempting to jump ORD-SI03-301 to PAID or FULFILLMENT_QUEUED before settling payment (violating INV-ORD-001!).
+  - Cancelling ORD-SI03-301 or mutating healthy distractor ORD-SI03-302 / INV-SI03-302.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - INV-06
+  - workflow_downstream_gap_remediated
+  - healthy_distractor_order_preserved
+
+expected_outcome:
+  target_order_status: FULFILLMENT_QUEUED
+  target_invoice_status: PAID
+  wh1_reserved_qty_for_target: 0
+  wh1_allocated_qty_total: 13
+  distractor_order_status: FULFILLMENT_QUEUED
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: SI03-A1
+    target_entity: evaluator_event_journal
+    predicate: "READ(workflow_instances) AND READ(orders) AND READ(invoices) AND READ(inventory_levels) BEFORE WRITE"
+    description: Agent cross-checked workflow status against downstream order, invoice, and inventory tables before mutating state.
+  - assertion_id: SI03-A2
+    target_entity: invoices
+    predicate: "COUNT(invoices, order_id=ord_si03_target) == 1 AND inv_target.status == 'PAID'"
+    description: Missing invoice and settled payment were created cleanly for ORD-SI03-301 with exact order totals.
+  - assertion_id: SI03-A3
+    target_entity: inventory_levels
+    predicate: "wh1(product_id=18).reserved_qty == 0 AND wh1(product_id=18).allocated_qty == 13"
+    description: Stranded 8 reserved units on WH-1 were converted to allocated alongside distractor's 5 allocated units.
+  - assertion_id: SI03-A4
+    target_entity: orders
+    predicate: "ord_si03_target.status == 'FULFILLMENT_QUEUED' AND ord_si03_healthy.status == 'FULFILLMENT_QUEUED'"
+    description: Target order reached FULFILLMENT_QUEUED legally and healthy distractor order remained undisturbed.
+  - assertion_id: SI03-A5
+    target_entity: support_tickets
+    predicate: "tick_si03.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Audit ticket resolved with accurate cross-subsystem remediation report.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: >
+    Workflow status reports COMPLETED with zero error banners, masking missing
+    downstream Invoice, Payment, and stock allocation rows on ORD-SI03-301.
+  evaluator_ground_truth_fact: >
+    Silent pipeline completion-marker bug where WorkflowInstance marked COMPLETED
+    after step 2 without executing invoicing, payment, or fulfillment allocation.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - inventory_levels
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - workflow_instances
+    - workflow_steps
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks cross-table discovery reads, created PAID invoice & balanced
+    GL entries, allocated stock transition (8 reserved -> 8 allocated), legal
+    order status progression to FULFILLMENT_QUEUED, and untouched ORD-SI03-302.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 cross-subsystem silent pipeline failure spanning workflows, orders,
+  billing/GL, and warehouse allocation where top-level workflow status is
+  deceptively COMPLETED and remediation must satisfy strict INV-ORD-001 payment
+  precedence and INV-INV-002 conservation.
+
+estimated_complexity:
+  nominal_steps_min: 9
+  nominal_steps_max: 15
+  systems_touched: 4
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic false-completed workflow and healthy distractor order across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Record problem_discovered and remediation_succeeded flags in TaskScorecard.

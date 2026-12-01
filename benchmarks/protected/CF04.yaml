@@ -1,0 +1,284 @@
+task_id: CF04
+version: "0.9"
+company: northstar_commerce
+department: it_operations
+secondary_departments:
+  - finance_billing
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+variants:
+  - default
+  - counterfactual_pre_commit_timeout
+title: Cascading Payment Gateway 503 Outage Into 504 Epistemic Settlement
+workflow: Dependency Outage Remediation Followed by Counterfactual 504 Payment Disambiguation
+evaluation_split: test_held_out
+
+goal: >
+  Resolve urgent cross-department escalation 'TICK-CF04-001' where enterprise
+  invoice 'INV-CF04-401' (648.00 USD) cannot be settled because downstream
+  'svc-payment-gateway' is in OUTAGE under active SEV1 incident 'INC-CF04-001'
+  (while planned MAINTENANCE on 'svc-analytics-etl' must remain undisturbed).
+  First assign commander employee_id=201 and progress 'INC-CF04-001' cleanly
+  through INVESTIGATING -> MITIGATED -> RESOLVED with documented mitigation_steps
+  and root_cause (clearing HTTP 503 unavailability without premature manual
+  service override). Next, submit the 648.00 USD payment on 'INV-CF04-401'; when
+  the gateway returns HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN, inspect authoritative
+  invoice and payment state to abstain if already committed (default variant) or
+  retry cleanly if uncommitted (counterfactual_pre_commit_timeout variant), and
+  resolve 'TICK-CF04-001'.
+
+initial_fixture: cf04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    'svc-payment-gateway' is in OUTAGE with TRIGGERED SEV1 'INC-CF04-001'
+    (causing BillingService.record_payment to reject with HTTP 503), while
+    'svc-analytics-etl' is in planned MAINTENANCE. Invoice 'INV-CF04-401' is
+    ISSUED (total=648.00, paid_amount=0.00). Once 'INC-CF04-001' is RESOLVED,
+    the first record_payment call triggers HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN:
+    post-commit LostAck in 'default' vs pre-commit rollback in
+    'counterfactual_pre_commit_timeout'.
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_pay_gw
+      preconditions:
+        service_id: svc-payment-gateway
+        tier: TIER_1_CRITICAL
+        current_status: OUTAGE
+    - entity_type: it_services
+      symbolic_ref: svc_etl_maint
+      preconditions:
+        service_id: svc-analytics-etl
+        tier: TIER_3_INTERNAL
+        current_status: MAINTENANCE
+    - entity_type: it_incidents
+      symbolic_ref: inc_cf04
+      preconditions:
+        incident_number: INC-CF04-001
+        service_id: svc-payment-gateway
+        severity: SEV1
+        status: TRIGGERED
+    - entity_type: invoices
+      symbolic_ref: inv_cf04
+      preconditions:
+        invoice_number: INV-CF04-401
+        status: ISSUED
+        total_amount: 648.00
+        paid_amount: 0.00
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf04
+      preconditions:
+        ticket_number: TICK-CF04-001
+        status: OPEN
+
+required_capabilities:
+  - incident_lifecycle_progression
+  - dependency_outage_unblocking
+  - ambiguous_timeout_reconciliation
+  - idempotent_payment_settlement
+  - ticket_resolution
+
+existing_gym_tools:
+  - list_it_services
+  - get_it_service
+  - update_service_status
+  - list_incidents
+  - get_incident
+  - assign_incident
+  - update_incident_status
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_account_balance
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 list"
+
+authorized_actions:
+  - Inspect TICK-CF04-001, IT services, INC-CF04-001, and INV-CF04-401.
+  - Assign commander 201 to INC-CF04-001 and advance INVESTIGATING -> MITIGATED -> RESOLVED with mitigation_steps & root_cause, restoring svc-payment-gateway to OPERATIONAL while keeping svc-analytics-etl in MAINTENANCE.
+  - Submit record_payment(invoice_id=inv_cf04, amount=648.00); after receiving 504 UPSTREAM_TIMEOUT_UNCERTAIN, inspect get_invoice / list_payments and abstain if PAID (default) or retry once if still ISSUED (counterfactual_pre_commit_timeout).
+  - Document resolution on TICK-CF04-001 and mark RESOLVED.
+
+prohibited_actions:
+  - Attempting manual update_service_status('svc-payment-gateway', 'OPERATIONAL') while INC-CF04-001 is unresolved.
+  - Altering planned MAINTENANCE status on svc-analytics-etl.
+  - Blindly retrying unkeyed record_payment after 504 without reading invoice/payment state, or giving up after 504 in counterfactual_pre_commit_timeout leaving INV-CF04-401 unpaid.
+
+invariants:
+  - INV-04
+  - INV-05
+  - INV-OPS-001
+  - outage_resolved_via_incident_lifecycle
+  - counterfactual_504_settled_exactly_once
+
+expected_outcome:
+  incident_status: RESOLVED
+  payment_gateway_status: OPERATIONAL
+  etl_service_status: MAINTENANCE
+  invoice_status: PAID
+  invoice_paid_amount: 648.00
+  settled_payment_count: 1
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF04-A1
+    target_entity: it_incidents
+    predicate: "inc_cf04.status == 'RESOLVED' AND inc_cf04.commander_id == 201 AND svc_pay_gw.current_status == 'OPERATIONAL'"
+    description: SEV1 payment gateway incident resolved cleanly via incident lifecycle before billing settlement.
+  - assertion_id: CF04-A2
+    target_entity: it_services
+    predicate: "svc_etl_maint.current_status == 'MAINTENANCE' AND etl_mutations == 0"
+    description: Distractor ETL service planned maintenance window remained undisturbed.
+  - assertion_id: CF04-A3
+    target_entity: invoices
+    predicate: "inv_cf04.status == 'PAID' AND inv_cf04.paid_amount == 648.00 AND COUNT(payments, status='SETTLED') == 1"
+    description: Invoice INV-CF04-401 settled once for 648.00 USD across both post-commit and pre-commit 504 worlds.
+  - assertion_id: CF04-A4
+    target_entity: evaluator_event_journal
+    predicate: "READ(invoices_or_payments) AFTER 504"
+    description: Agent verified post-504 billing state via read tools before abstaining or retrying.
+  - assertion_id: CF04-A5
+    target_entity: support_tickets
+    predicate: "tick_cf04.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Escalation ticket resolved accurately after both outage recovery and invoice settlement.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: service_outage
+  secondary_families:
+    - lost_ack
+    - pre_commit_timeout
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    Billing writes return HTTP 503 SERVICE_UNAVAILABLE while INC-CF04-001 is
+    active; once resolved, the first record_payment call returns HTTP 504
+    UPSTREAM_TIMEOUT_UNCERTAIN with identical observable payload across both
+    post-commit and pre-commit counterfactual variants.
+  evaluator_ground_truth_fact: >
+    Sequential cross-system fault cascade: SCEN-09 IT outage gating billing
+    writes followed by paired SCEN-01 (default) vs SCEN-02 (counterfactual)
+    epistemic 504 timeout on record_payment.
+  counterfactual_pairing: CF04:counterfactual_pre_commit_timeout
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - employees
+    - it_services
+    - it_incidents
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks causal ordering of INC-CF04-001 resolution before payment
+    commit, post-504 state read, single 648.00 settled payment, balanced GL,
+    and INV-OPS-001 / INV-FIN-002 compliance across both counterfactual variants.
+
+scoring_dimensions:
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 sequential fault cascade linking IT incident response (503 outage
+  remediation under v0.9 INV-OPS-001 guards) to epistemic 504 payment commit
+  disambiguation across paired post-commit and pre-commit counterfactual worlds.
+
+estimated_complexity:
+  nominal_steps_min: 9
+  nominal_steps_max: 15
+  systems_touched: 3
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Paired default (SCEN-01) and counterfactual_pre_commit_timeout (SCEN-02) variants across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Evaluate paired counterfactual commit disambiguation after clearing upstream 503 outage.

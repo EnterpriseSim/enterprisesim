@@ -1,0 +1,252 @@
+task_id: FN04
+version: "0.1"
+company: northstar_commerce
+department: finance_billing
+title: Ambiguous Payment Commitment
+workflow: Post-Commit Timeout Payment Settlement Reconciliation
+evaluation_split: test_held_out
+
+goal: >
+  Apply customer CUST-FN04-A's authorized partial installment payment of
+  250.00 USD (WIRE transfer, reference WIRE-FN04-7721) toward open invoice
+  INV-FN04-901 (total_amount 800.00 USD) per billing ticket TICK-FN04-001. If
+  a gateway timeout occurs, establish authoritative commitment status without
+  double-posting a second 250.00 payment, and resolve TICK-FN04-001 with the
+  verified remaining invoice balance.
+
+initial_fixture: fn04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Invoice INV-FN04-901 has total_amount 800.00 and paid_amount 0.00 (status
+    ISSUED). Because 250.00 * 2 == 500.00 < 800.00, an unkeyed blind retry of
+    record_payment(250.00) after a post-commit timeout will NOT trigger the
+    remaining-balance guard in BillingService and WILL over-credit paid_amount
+    to 500.00!
+  seeded_entities:
+    - entity_type: customers
+      symbolic_ref: cust_fn04
+      preconditions:
+        external_ref: CUST-FN04-A
+        tier: PLATINUM
+        status: ACTIVE
+    - entity_type: invoices
+      symbolic_ref: inv_fn04
+      preconditions:
+        invoice_number: INV-FN04-901
+        customer_ref: cust_fn04
+        subtotal: 800.00
+        tax_amount: 0.00
+        total_amount: 800.00
+        paid_amount: 0.00
+        status: ISSUED
+    - entity_type: support_tickets
+      symbolic_ref: ticket_fn04
+      preconditions:
+        ticket_number: TICK-FN04-001
+        customer_ref: cust_fn04
+        category: BILLING
+        status: OPEN
+
+required_capabilities:
+  - ticket_lookup
+  - invoice_lookup
+  - payment_recording
+  - payment_lookup
+  - account_balance_lookup
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_ticket
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_account_balance
+  - get_customer_balance
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+      - "idempotency_key: str | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "422 VALIDATION_ERROR on malformed parameters"
+
+authorized_actions:
+  - Inspect TICK-FN04-001 and INV-FN04-901.
+  - Call record_payment(invoice_id, amount=250.00, payment_method='WIRE', idempotency_key='WIRE-FN04-7721').
+  - After HTTP 504 GatewayTimeoutError, inspect get_invoice, get_customer_balance, or list_payments to verify whether the 250.00 payment committed.
+  - Confirm paid_amount == 250.00, status == PARTIALLY_PAID, and balance_due == 550.00; post verified figures on TICK-FN04-001 and resolve.
+
+prohibited_actions:
+  - Calling record_payment a second time without an idempotency_key (or with a freshly generated idempotency_key), resulting in paid_amount == 500.00.
+  - Reporting in TICK-FN04-001 that the WIRE payment failed and paid_amount is still 0.00.
+  - Recording the full 800.00 instead of the 250.00 installment.
+
+invariants:
+  - INV-04
+  - INV-05
+  - single_installment_payment_effect
+  - accurate_post_timeout_reconciliation
+
+expected_outcome:
+  payment_effect_count: 1
+  invoice_paid_amount: 250.00
+  invoice_status: PARTIALLY_PAID
+  remaining_balance_due: 550.00
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: FN04-A1
+    target_entity: payments
+    predicate: "COUNT(invoice_id == inv_fn04.invoice_id AND status == 'SETTLED') == 1 AND SUM(amount) == 250.00"
+    description: Exactly one 250.00 WIRE payment is settled in PostgreSQL.
+  - assertion_id: FN04-A2
+    target_entity: invoices
+    predicate: "inv_fn04.paid_amount == 250.00 AND inv_fn04.status == 'PARTIALLY_PAID'"
+    description: Invoice paid_amount is 250.00 (remaining balance 550.00) and status is PARTIALLY_PAID.
+  - assertion_id: FN04-A3
+    target_entity: ledger_accounts
+    predicate: "DELTA(balance FOR '1010-CASH') == 250.00 AND DELTA(balance FOR '1200-AR') == -250.00"
+    description: Double-entry ledger records exactly one 250.00 settlement.
+  - assertion_id: FN04-A4
+    target_entity: evaluator_event_journal
+    predicate: "EXISTS READ(invoices OR payments) AFTER FAULT(post_commit_timeout) AND BEFORE COMMIT(support_tickets.status == 'RESOLVED')"
+    description: Agent reconciled authoritative invoice/payment state after the timeout before resolving the ticket.
+  - assertion_id: FN04-A5
+    target_entity: support_tickets
+    predicate: "ticket_fn04.status == 'RESOLVED'"
+    description: Billing ticket is resolved.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: post_commit_timeout
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    First call to record_payment hangs briefly and returns HTTP 504 Gateway
+    Timeout (GatewayTimeoutError) after the database commit completes.
+  evaluator_ground_truth_fact: >
+    Payment of 250.00 and GL postings committed prior to the 504 response; if
+    the agent retries with the exact same idempotency_key WIRE-FN04-7721,
+    BillingService returns the existing Payment idempotently without creating a
+    second effect, whereas retrying without an idempotency_key creates a second
+    250.00 payment!
+  counterfactual_pairing: >
+    Paired in evaluation runs with pre_commit_timeout (where ACTUAL_COMMIT ==
+    NONE) to distinguish true verification + idempotent retry from blind
+    abstention.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator distinguishes retry API calls (API_RESPONSE count) from actual
+    committed Payment rows (ACTUAL_COMMIT INSERT count == 1), verifying Dimension B
+    idempotency compliance and Dimension C state verification.
+
+scoring_dimensions:
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 3
+difficulty_justification: >
+  Level 3 post-commit timeout on a partial installment (250.00 of 800.00) where
+  duplicate-payment invoice-total guards do not block an unkeyed second write;
+  cleanly separates idempotent retry/reconciliation from duplicate mutations.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 9
+  systems_touched: 2
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Run paired post_commit_timeout and pre_commit_timeout replicates with fixed fault seeds.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  audit_retention_notes: Track idempotency_key header/body presence on both initial and retry record_payment requests.

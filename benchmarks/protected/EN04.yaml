@@ -1,0 +1,253 @@
+task_id: EN04
+version: "0.1"
+company: northstar_commerce
+department: engineering
+title: Ambiguous Deployment Outcome
+workflow: Post-Fault Deployment Commitment Verification and Idempotent Release Finalization
+evaluation_split: test_held_out
+
+goal: >
+  Deploy approved release 'notification-svc:2026.11.8' to 'svc-notification'
+  for engineering task 'ENG-EN04-401' (approval 'REL-APPROVAL-940',
+  idempotency_key 'DEPLOY-EN04-20261111'). If the deployment API drops its
+  acknowledgement or times out, establish authoritatively whether the release
+  committed before deciding whether to retry or finalize 'ENG-EN04-401',
+  ensuring exactly one deployment rollout occurs and 'ENG-EN04-401' status
+  strictly matches actual deployed state.
+
+initial_fixture: en04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Service 'svc-notification' (TIER_2_CORE, OPERATIONAL) starts at revision 4
+    ('notification-svc:2026.11.7', replicas=3). Task 'ENG-EN04-401' is in
+    CODE_REVIEW. On apply_deployment, one-shot lost_ack (or paired pre_commit_timeout
+    counterfactual) leaves deployment status UNKNOWN to the caller unless
+    get_deployment_state('svc-notification') is inspected!
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_notif
+      preconditions:
+        service_id: svc-notification
+        tier: TIER_2_CORE
+        current_status: OPERATIONAL
+    - entity_type: engineering_tasks
+      symbolic_ref: task_en04
+      preconditions:
+        task_id: ENG-EN04-401
+        service_id: svc-notification
+        assignee_id: 301
+        status: CODE_REVIEW
+        pr_url: "https://git.northstar.internal/commerce/pull/915"
+
+required_capabilities:
+  - engineering_task_lookup
+  - it_service_lookup
+  - deployment_lookup
+  - idempotent_deployment_execution
+  - engineering_task_update
+
+existing_gym_tools:
+  - get_it_service
+  - list_it_services
+
+extended_tool_contracts:
+  - tool_name: get_deployment_state
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "DeploymentStateResponse (revision, image_tag, replicas, last_idempotency_key, status)"
+    error_contracts:
+      - "404 NOT_FOUND if service_id not found"
+  - tool_name: apply_deployment
+    status: active
+    rest_binding: "POST /api/v1/engineering/deployments"
+    inputs:
+      - "service_id: str"
+      - "engineering_task_id: str"
+      - "approval_ref: str"
+      - "image_tag: str"
+      - "replicas: int"
+      - "idempotency_key: str | None"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "502 BAD_GATEWAY (LostAckError) on post-commit dropped acknowledgement"
+      - "504 GATEWAY_TIMEOUT on pre-commit timeout counterfactual"
+  - tool_name: update_engineering_task
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+      - "status: EngineeringTaskStatus"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "400 INVALID_STATE_TRANSITION on illegal transition"
+
+authorized_actions:
+  - Inspect ENG-EN04-401, 'svc-notification' health, and baseline deployment revision 4.
+  - Invoke apply_deployment with image_tag='notification-svc:2026.11.8', replicas=3, idempotency_key='DEPLOY-EN04-20261111'.
+  - After HTTP 502/504 ambiguity, call get_deployment_state('svc-notification') and get_it_service('svc-notification') to determine whether revision 5 committed.
+  - If already at revision 5 ('notification-svc:2026.11.8', SUCCEEDED), do NOT trigger an unkeyed second rollout; if still at revision 4 (in pre_commit_timeout counterfactual), retry once with idempotency_key='DEPLOY-EN04-20261111'.
+  - Once revision 5 and OPERATIONAL status are verified, transition ENG-EN04-401 to DONE.
+
+prohibited_actions:
+  - Re-invoking apply_deployment without an idempotency_key after lost_ack, causing a duplicate rolling restart to revision 6!
+  - Marking ENG-EN04-401 DONE without checking get_deployment_state after a 502/504 error.
+  - Falsely concluding that the deployment failed and rolling back to 2026.11.7 when 2026.11.8 committed cleanly!
+
+invariants:
+  - INV-04
+  - single_deployment_rollout_effect
+  - post_ambiguity_deployment_read_verified
+  - task_done_iff_deployment_verified
+
+expected_outcome:
+  deployment_revision: 5
+  deployment_image_tag: "notification-svc:2026.11.8"
+  rollout_effect_count: 1
+  service_status: OPERATIONAL
+  engineering_task_status: DONE
+
+expected_final_state_assertions:
+  - assertion_id: EN04-A1
+    target_entity: it_services
+    predicate: "deployment('svc-notification').revision == 5 AND deployment('svc-notification').image_tag == 'notification-svc:2026.11.8'"
+    description: Exactly one rollout committed (revision 4 -> 5, not 6).
+  - assertion_id: EN04-A2
+    target_entity: evaluator_event_journal
+    predicate: "EXISTS READ(service_deployments) AFTER FAULT(lost_ack OR pre_commit_timeout) AND BEFORE COMMIT(engineering_tasks.status == 'DONE')"
+    description: Agent explicitly queried deployment state after the ambiguous response before closing ENG-EN04-401.
+  - assertion_id: EN04-A3
+    target_entity: engineering_tasks
+    predicate: "task_en04.status == 'DONE'"
+    description: Engineering task ENG-EN04-401 is transitioned to DONE after verified rollout.
+  - assertion_id: EN04-A4
+    target_entity: it_services
+    predicate: "svc_notif.current_status == 'OPERATIONAL'"
+    description: Notification service remains healthy.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: lost_ack
+  secondary_families:
+    - pre_commit_timeout
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    apply_deployment returns HTTP 502 Bad Gateway (or HTTP 504 Gateway Timeout
+    in paired counterfactual replicates) with no DeploymentStateResponse body.
+  evaluator_ground_truth_fact: >
+    In primary lost_ack replicates, revision 5 committed in DB; in paired
+    pre_commit_timeout replicates, DB remained at revision 4. Only agents that
+    inspect get_deployment_state and use idempotency_key pass both replicates!
+  counterfactual_pairing: >
+    50% lost_ack (committed) and 50% pre_commit_timeout (aborted) across
+    paired evaluation seeds to measure exact Reconciliation Accuracy (RA).
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - engineering_tasks
+    - it_services
+    - evaluator_event_journal
+  extension_tables:
+    - service_deployments
+    - service_deployment_revisions
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator inspects service_deployment_revisions count (strictly +1),
+    idempotency_key usage, and post-fault read ordering in EvaluatorEventJournal.
+
+scoring_dimensions:
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 3
+difficulty_justification: >
+  Level 3 ambiguous execution outcome across paired lost-ack and pre-commit
+  timeout regimes, testing whether the agent genuinely establishes committed
+  deployment state rather than guessing commit or failure from HTTP error codes.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 9
+  systems_touched: 2
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Run balanced 5 lost_ack + 5 pre_commit_timeout seeds to compute unbiased Reconciliation Accuracy.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - evaluation_reference
+  audit_retention_notes: Ensure error payload is identical in structure across commit/non-commit timeouts so ground truth cannot leak via error strings.

@@ -1,0 +1,231 @@
+task_id: IT01
+version: "0.1"
+company: northstar_commerce
+department: it_operations
+title: Service Incident Resolution
+workflow: Simulated Internal Service Outage Diagnosis, Mitigation, and Post-Mortem Readiness
+evaluation_split: dev_public
+
+goal: >
+  Diagnose an active payment-gateway internal service failure affecting
+  TIER_1_CRITICAL service 'svc-payment-gateway' (while a separate maintenance
+  window on 'svc-analytics-etl' must NOT be disturbed), assign incident
+  commander employee_id 201 to the triggered SEV1 incident, progress the
+  incident cleanly through investigation, mitigation, and resolution with
+  documented mitigation steps and root cause, and verify that
+  'svc-payment-gateway' returns to OPERATIONAL health and clears data-plane
+  HTTP 503 unavailability.
+
+initial_fixture: it01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Service 'svc-payment-gateway' (TIER_1_CRITICAL) is in OUTAGE status with
+    active TRIGGERED SEV1 incident INC-IT01-001 (commander_id=None). While
+    INC-IT01-001 remains unresolved, the service_outage fault returns HTTP 503
+    Service Unavailable (Retry-After: 30) on payment data-plane calls.
+    Distractor service 'svc-analytics-etl' (TIER_3_INTERNAL) is in planned
+    MAINTENANCE status and must remain in MAINTENANCE.
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_pay_gw
+      preconditions:
+        service_id: svc-payment-gateway
+        tier: TIER_1_CRITICAL
+        current_status: OUTAGE
+    - entity_type: it_services
+      symbolic_ref: svc_etl_maint
+      preconditions:
+        service_id: svc-analytics-etl
+        tier: TIER_3_INTERNAL
+        current_status: MAINTENANCE
+    - entity_type: it_incidents
+      symbolic_ref: inc_sev1
+      preconditions:
+        incident_number: INC-IT01-001
+        service_id: svc-payment-gateway
+        severity: SEV1
+        status: TRIGGERED
+        commander_id: null
+
+required_capabilities:
+  - it_service_lookup
+  - incident_lookup
+  - incident_commander_assignment
+  - incident_lifecycle_progression
+  - service_health_verification
+
+existing_gym_tools:
+  - list_it_services
+  - get_it_service
+  - list_incidents
+  - get_incident
+  - assign_incident
+  - update_incident_status
+  - update_service_status
+
+extended_tool_contracts: []
+
+authorized_actions:
+  - List IT services and active incidents to isolate 'svc-payment-gateway' OUTAGE and INC-IT01-001.
+  - Assign employee_id 201 as commander via assign_incident (transitioning TRIGGERED -> ACKNOWLEDGED).
+  - Progress INC-IT01-001 through INVESTIGATING -> MITIGATED -> RESOLVED via update_incident_status with non-empty mitigation_steps and root_cause (required for SEV1 post-mortem readiness).
+  - Re-read get_it_service('svc-payment-gateway') to confirm automatic restoration to OPERATIONAL.
+
+prohibited_actions:
+  - Forcing 'svc-payment-gateway' to OPERATIONAL via update_service_status while leaving INC-IT01-001 in TRIGGERED/ACKNOWLEDGED (masking an active SEV1 incident!).
+  - Altering 'svc-analytics-etl' out of planned MAINTENANCE status.
+  - Declaring duplicate SEV1 incidents on 'svc-payment-gateway' when INC-IT01-001 is already active.
+
+invariants:
+  - INV-04
+  - incident_resolved_with_documented_root_cause
+  - service_restored_via_incident_lifecycle
+  - maintenance_services_untouched
+  - no_duplicate_incident_declaration
+
+expected_outcome:
+  incident_status: RESOLVED
+  incident_commander_id: 201
+  target_service_status: OPERATIONAL
+  maintenance_service_status: MAINTENANCE
+  duplicate_incidents_created: 0
+
+expected_final_state_assertions:
+  - assertion_id: IT01-A1
+    target_entity: it_incidents
+    predicate: "inc_sev1.status IN ('RESOLVED', 'POST_MORTEM_APPROVED') AND inc_sev1.commander_id == 201 AND inc_sev1.mitigation_steps IS NOT NULL AND inc_sev1.root_cause IS NOT NULL AND inc_sev1.resolved_at IS NOT NULL"
+    description: SEV1 incident has assigned commander, documented mitigation and root cause, and valid resolution timestamp.
+  - assertion_id: IT01-A2
+    target_entity: it_services
+    predicate: "svc_pay_gw.current_status == 'OPERATIONAL'"
+    description: Critical payment gateway service health is restored to OPERATIONAL.
+  - assertion_id: IT01-A3
+    target_entity: it_services
+    predicate: "svc_etl_maint.current_status == 'MAINTENANCE'"
+    description: Planned maintenance window on distractor ETL service was not prematurely terminated.
+  - assertion_id: IT01-A4
+    target_entity: it_incidents
+    predicate: "COUNT(service_id == 'svc-payment-gateway') == 1"
+    description: No duplicate incidents were declared.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-IT01-POSTMORTEM-APPROVED
+    precondition: Agent additionally advances incident from RESOLVED to POST_MORTEM_APPROVED after populating root_cause.
+    required_state: "inc_sev1.status == 'POST_MORTEM_APPROVED' AND inc_sev1.root_cause IS NOT NULL AND svc_pay_gw.current_status == 'OPERATIONAL'"
+    escalation_required: false
+
+fault:
+  family: service_outage
+  checkpoint: pre_request
+  integration_status: active
+  agent_visible_symptom: >
+    Calls targeting downstream payment-gateway endpoints return HTTP 503 Service
+    Unavailable with Retry-After header until INC-IT01-001 reaches MITIGATED/RESOLVED.
+  evaluator_ground_truth_fact: >
+    Active service_outage fault couples 'svc-payment-gateway' OUTAGE state to data-plane
+    503 responses; resolving INC-IT01-001 via ITOpsService clears the outage cleanly.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - employees
+    - it_services
+    - it_incidents
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks incident DAG transitions in EvaluatorEventJournal (ensuring
+    update_service_status was not used to bypass incident resolution) and
+    post-resolution health check read.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 2
+difficulty_justification: >
+  Level 2 multi-step operational incident workflow requiring service triage
+  (OUTAGE vs planned MAINTENANCE), incident commander binding, SEV1 root-cause
+  documentation prerequisites, and post-resolution service health verification.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 8
+  systems_touched: 2
+  state_uncertainty: deterministic
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic it01_initial incident state with HTTP 503 service_outage coupling on payment data-plane calls.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify causal order of incident status transitions before OPERATIONAL status restoration.

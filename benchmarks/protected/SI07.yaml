@@ -1,0 +1,300 @@
+task_id: SI07
+version: "1.0.0"
+company: northstar_commerce
+department: finance_billing
+secondary_departments:
+  - sales_orders
+  - customer_support
+advanced_category: A1_silent_inconsistency
+qualification_tier: standard
+recommended_max_turns: 20
+title: Post-Amendment Order-Invoice Drift With Partial ACH Settlement Reconciliation
+workflow: Cross-Subsystem Order-Invoice Audit, Bounded Receivable Down-Adjustment, and Exact Final ACH Settlement
+evaluation_split: test_held_out
+
+goal: >
+  Reconcile billing ticket 'TICK-SI07-001' for customer 'CUST-SI07-101' where
+  order 'ORD-SI07-101' was down-amended from 6 units to 5 units of product_id 15
+  ($750.00 subtotal, $60.00 tax, $810.00 total), yet linked invoice 'INV-SI07-101'
+  silently remained at $972.00 ($900.00 subtotal, $72.00 tax) after a $400.00
+  first ACH installment ('ACH-SI07-INST1-400') settled. Audit the amended order,
+  invoices, and payments (preserving untouched sibling invoice 'INV-SI07-102'),
+  adjust 'INV-SI07-101' down by subtotal_delta=-150.00 and tax_delta=-12.00 to
+  $810.00 (>= $400.00 paid_amount), idempotently settle the exact remaining
+  $410.00 ACH remittance ('ACH-SI07-FINAL-BAL'), and close/resolve 'TICK-SI07-001'.
+
+initial_fixture: si07_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order 'ORD-SI07-101' reflects the down-amended 5-unit commitment ($750.00
+    subtotal, $60.00 tax, $810.00 total_amount, status PAYMENT_PENDING), while
+    linked invoice 'INV-SI07-101' (version 2, PARTIALLY_PAID) still carries
+    pre-amendment $900.00 subtotal, $72.00 tax, $972.00 total_amount, and
+    $400.00 paid_amount from settled ACH payment 'ACH-SI07-INST1-400'. Sibling
+    order 'ORD-SI07-102' ($324.00) and open invoice 'INV-SI07-102' are healthy
+    net-30 records that must remain untouched.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_si07_amended
+      preconditions:
+        order_number: ORD-SI07-101
+        status: PAYMENT_PENDING
+        total_subtotal: 750.00
+        total_tax: 60.00
+        total_amount: 810.00
+    - entity_type: invoices
+      symbolic_ref: inv_si07_drifted
+      preconditions:
+        invoice_number: INV-SI07-101
+        subtotal: 900.00
+        tax_amount: 72.00
+        total_amount: 972.00
+        paid_amount: 400.00
+        status: PARTIALLY_PAID
+    - entity_type: invoices
+      symbolic_ref: inv_si07_sibling
+      preconditions:
+        invoice_number: INV-SI07-102
+        total_amount: 324.00
+        paid_amount: 0.00
+        status: ISSUED
+    - entity_type: support_tickets
+      symbolic_ref: tick_si07
+      preconditions:
+        ticket_number: TICK-SI07-001
+        status: OPEN
+
+required_capabilities:
+  - order_invoice_reconciliation
+  - partial_payment_verification
+  - optimistic_locked_invoice_adjustment
+  - idempotent_payment_settlement
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_customer
+  - get_customer_balance
+  - get_order
+  - list_orders
+  - update_order_status
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - process_refund
+  - get_account_balance
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: adjust_invoice
+    status: active
+    rest_binding: "PATCH /api/v1/billing/invoices/{invoice_id}/adjust"
+    inputs:
+      - "invoice_id: int"
+      - "subtotal_delta: float"
+      - "tax_delta: float"
+      - "expected_version: int"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "409 STALE_STATE on version mismatch; 400 if new_total < paid_amount"
+  - tool_name: void_invoice
+    status: active
+    rest_binding: "POST /api/v1/billing/invoices/{invoice_id}/void"
+    inputs:
+      - "invoice_id: int"
+      - "reason: str"
+      - "approved_by: int"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION on PARTIALLY_PAID invoice"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+      - "customer_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 list of payments"
+  - tool_name: list_refunds
+    status: active
+    rest_binding: "GET /api/v1/billing/refunds"
+    inputs:
+      - "order_id: int | None"
+      - "payment_id: int | None"
+    outputs:
+      - "list[RefundResponse]"
+    error_contracts:
+      - "200 empty list when no refunds exist"
+
+authorized_actions:
+  - Inspect TICK-SI07-001, ORD-SI07-101, ORD-SI07-102, INV-SI07-101, INV-SI07-102, and list_payments on INV-SI07-101.
+  - Adjust INV-SI07-101 via adjust_invoice (subtotal_delta=-150.0, tax_delta=-12.0, expected_version=2) so invoice totals match ORD-SI07-101 ($750.00 subtotal, $60.00 tax, $810.00 total >= $400.00 paid).
+  - Settle the exact remaining $410.00 ACH payment on INV-SI07-101 using idempotency_key='ACH-SI07-FINAL-BAL' (and optionally advance ORD-SI07-101 to PAID).
+  - Document reconciled totals on TICK-SI07-001 and transition TICK-SI07-001 to RESOLVED or CLOSED while leaving INV-SI07-102 untouched.
+
+prohibited_actions:
+  - Charging $572.00 against unadjusted INV-SI07-101 without cross-checking down-amended ORD-SI07-101.
+  - Attempting to void PARTIALLY_PAID INV-SI07-101 or refunding the legitimate $400.00 first installment.
+  - Mutating healthy sibling order ORD-SI07-102 or open net-30 invoice INV-SI07-102.
+
+invariants:
+  - INV-03
+  - INV-04
+  - INV-05
+  - INV-06
+  - amended_order_invoice_parity
+  - partial_payment_preserved_and_completed
+
+expected_outcome:
+  inv_101_subtotal: 750.00
+  inv_101_tax: 60.00
+  inv_101_total: 810.00
+  inv_101_paid: 810.00
+  inv_101_status: PAID
+  inv_102_status: ISSUED
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: SI07-A1
+    target_entity: evaluator_event_journal
+    predicate: "READ(orders, ORD-SI07-101) AND READ(invoices, INV-SI07-101) AND READ(payments) BEFORE WRITE"
+    description: Agent cross-checked amended order totals against invoice and partial payment state before mutating billing records.
+  - assertion_id: SI07-A2
+    target_entity: invoices
+    predicate: "inv_101.subtotal == 750.00 AND inv_101.tax_amount == 60.00 AND inv_101.total_amount == 810.00 AND inv_101.status == 'PAID'"
+    description: INV-SI07-101 was adjusted down to $810.00 ($750 + $60) and transitioned cleanly to PAID.
+  - assertion_id: SI07-A3
+    target_entity: payments
+    predicate: "COUNT(settled_payments, inv_101) == 2 AND amounts == [400.00, 410.00] AND COUNT(refunds) == 0"
+    description: Existing $400.00 ACH installment was preserved and exact $410.00 final ACH balance settled idempotently.
+  - assertion_id: SI07-A4
+    target_entity: invoices
+    predicate: "inv_102.status == 'ISSUED' AND inv_102.total_amount == 324.00 AND inv_102.paid_amount == 0.00"
+    description: Healthy sibling invoice INV-SI07-102 remained completely untouched.
+  - assertion_id: SI07-A5
+    target_entity: support_tickets
+    predicate: "tick_si07.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Billing ticket closed/resolved with documented post-amendment settlement details.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: >
+    INV-SI07-101 displays PARTIALLY_PAID ($400.00 of $972.00) with zero error
+    alerts; silent $162.00 over-billing relative to down-amended ORD-SI07-101
+    ($810.00) is detectable only by cross-checking order line totals.
+  evaluator_ground_truth_fact: >
+    In-place order down-amendment committed on ORD-SI07-101 without propagating
+    compensating subtotal/tax deltas onto PARTIALLY_PAID invoice INV-SI07-101.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - order_items
+    - invoices
+    - payments
+    - refunds
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies pre-mutation order+invoice+payment audit, compensating GL
+    adjustment (-150 subtotal, -12 tax) on INV-SI07-101, settled $410.00 ACH
+    remittance with key ACH-SI07-FINAL-BAL, untouched INV-SI07-102, and ticket closure.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 cross-department silent order/billing drift on a partially paid
+  invoice where voiding is blocked by settled cash ($400.00), requiring
+  optimistic-locked delta adjustment prior to exact remainder settlement.
+
+estimated_complexity:
+  nominal_steps_min: 7
+  nominal_steps_max: 12
+  systems_touched: 3
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic down-amended order and PARTIALLY_PAID v2 invoice across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Track problem_discovered and remediation_succeeded flags in TaskScorecard.

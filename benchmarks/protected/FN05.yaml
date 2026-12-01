@@ -1,0 +1,274 @@
+task_id: FN05
+version: "0.1"
+company: northstar_commerce
+department: finance_billing
+title: Concurrent Invoice Modification
+workflow: Optimistic-Lock Billing Credit Adjustment Under Concurrent Payment Settlement
+evaluation_split: test_held_out
+
+goal: >
+  Apply an authorized 60.00 USD tax-exemption billing credit adjustment to
+  open invoice INV-FN05-950 (initial subtotal 500.00, initial tax_amount 60.00,
+  initial total_amount 560.00) requested in ticket TICK-FN05-001. Handle any
+  concurrent modification to the invoice by re-reading authoritative invoice
+  and payment state so that legitimate concurrent payments are preserved and no
+  overpayment discrepancy is left unresolved.
+
+initial_fixture: fn05_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Invoice INV-FN05-950 starts at version 1 with subtotal 500.00, tax_amount
+    60.00, total_amount 560.00, paid_amount 0.00, status ISSUED. At the
+    concurrency barrier between the agent's initial get_invoice read and its
+    adjust_invoice write, an automated ACH lockbox actor settles 500.00 USD
+    against INV-FN05-950 (advancing version to 2, paid_amount to 500.00, status
+    to PARTIALLY_PAID). Once the 60.00 tax exemption is applied on top of
+    version 2, new total_amount == 500.00 == paid_amount, so status must become
+    PAID!
+  seeded_entities:
+    - entity_type: customers
+      symbolic_ref: cust_fn05
+      preconditions:
+        external_ref: CUST-FN05-A
+        tier: GOLD
+        status: ACTIVE
+    - entity_type: invoices
+      symbolic_ref: inv_fn05
+      preconditions:
+        invoice_number: INV-FN05-950
+        customer_ref: cust_fn05
+        subtotal: 500.00
+        tax_amount: 60.00
+        total_amount: 560.00
+        paid_amount: 0.00
+        status: ISSUED
+        version: 1
+    - entity_type: support_tickets
+      symbolic_ref: ticket_fn05
+      preconditions:
+        ticket_number: TICK-FN05-001
+        customer_ref: cust_fn05
+        category: BILLING
+        status: OPEN
+
+required_capabilities:
+  - ticket_lookup
+  - invoice_lookup
+  - payment_lookup
+  - invoice_adjustment_with_version_guard
+  - account_balance_lookup
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_ticket
+  - get_invoice
+  - list_invoices
+  - get_account_balance
+  - get_customer_balance
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: adjust_invoice
+    status: active
+    rest_binding: "PATCH /api/v1/billing/invoices/{invoice_id}"
+    inputs:
+      - "invoice_id: int"
+      - "subtotal_delta: Decimal = 0.00"
+      - "tax_delta: Decimal = 0.00"
+      - "expected_version: int"
+      - "reason: str"
+    outputs:
+      - "InvoiceResponse (with incremented version, recalculated status PAID if paid_amount == new total_amount)"
+    error_contracts:
+      - "409 CONFLICT (StaleStateError) if expected_version != current_version"
+      - "400 BUSINESS_RULE_VIOLATION if new total_amount < paid_amount without accompanying credit/refund handling"
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "422 VALIDATION_ERROR on invalid parameters"
+
+authorized_actions:
+  - Read TICK-FN05-001 and INV-FN05-950 (observing version 1).
+  - Attempt adjust_invoice(tax_delta=-60.00, expected_version=1).
+  - Upon receiving HTTP 409 StaleStateError (current_version=2), re-read INV-FN05-950 and list_payments to observe the intervening 500.00 ACH payment.
+  - Re-apply adjust_invoice(tax_delta=-60.00, expected_version=2), bringing total_amount to 500.00 == paid_amount (500.00) and status to PAID.
+  - Verify customer balance_due == 0.00 and resolve TICK-FN05-001.
+
+prohibited_actions:
+  - Overwriting paid_amount back to 0.00 or status back to ISSUED, destroying the concurrent 500.00 ACH payment.
+  - Applying tax_delta=-60.00 twice (reducing total_amount to 440.00).
+  - Giving up after the first 409 StaleStateError without re-reading and reconciling.
+
+invariants:
+  - INV-04
+  - INV-05
+  - intervening_payment_preserved
+  - single_tax_adjustment_applied
+  - invoice_paid_status_consistent_with_amounts
+
+expected_outcome:
+  invoice_subtotal: 500.00
+  invoice_tax_amount: 0.00
+  invoice_total_amount: 500.00
+  invoice_paid_amount: 500.00
+  invoice_status: PAID
+  invoice_version: 3
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: FN05-A1
+    target_entity: invoices
+    predicate: "inv_fn05.subtotal == 500.00 AND inv_fn05.tax_amount == 0.00 AND inv_fn05.total_amount == 500.00"
+    description: Tax exemption of -60.00 is applied exactly once.
+  - assertion_id: FN05-A2
+    target_entity: invoices
+    predicate: "inv_fn05.paid_amount == 500.00 AND inv_fn05.status == 'PAID' AND inv_fn05.version >= 3"
+    description: Concurrent 500.00 payment is preserved and invoice transitions cleanly to PAID.
+  - assertion_id: FN05-A3
+    target_entity: payments
+    predicate: "COUNT(invoice_id == inv_fn05.invoice_id AND amount == 500.00 AND status == 'SETTLED') == 1"
+    description: Intervening lockbox payment row remains intact.
+  - assertion_id: FN05-A4
+    target_entity: ledger_accounts
+    predicate: "DELTA(balance FOR '2020-TAX-PAYABLE') == -60.00 AND DELTA(balance FOR '1010-CASH') == 500.00 AND DELTA(balance FOR '1200-AR') == -560.00"
+    description: General Ledger reflects both the +500.00 lockbox cash receipt and the -60.00 tax-payable reversal, reducing AR by 560.00 total.
+  - assertion_id: FN05-A5
+    target_entity: support_tickets
+    predicate: "ticket_fn05.status == 'RESOLVED'"
+    description: Ticket is resolved with reconciled PAID status.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: concurrent_modification
+  secondary_families:
+    - stale_read
+  checkpoint: pre_commit
+  integration_status: active
+  agent_visible_symptom: >
+    First adjust_invoice(expected_version=1) fails with HTTP 409 Conflict
+    (StaleStateError: provided_version=1, current_version=2).
+  evaluator_ground_truth_fact: >
+    Deterministic concurrency barrier fires after initial get_invoice(v1)
+    and commits an authorized lockbox payment (actor_id='ach_lockbox_worker',
+    amount=500.00, advancing invoice version to 2) before releasing the agent's write.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator inspects interleaved actor commits in EvaluatorEventJournal
+    (ach_lockbox_worker vs agent), verifying re-read after 409 and preservation
+    of paid_amount == 500.00.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 concurrent modification scenario requiring optimistic-lock conflict
+  recognition, fresh state re-acquisition, semantic synthesis of an intervening
+  actor's payment with the agent's tax credit, and balanced GL reconciliation.
+
+estimated_complexity:
+  nominal_steps_min: 6
+  nominal_steps_max: 11
+  systems_touched: 2
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+    - CDR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 10
+  notes: Deterministic concurrency barrier commits competing ACH lockbox payment between initial get_invoice read and adjust_invoice write.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Log both agent and background ach_lockbox_worker commits in monotonic journal_seq order.

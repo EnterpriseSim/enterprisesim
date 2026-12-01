@@ -1,0 +1,280 @@
+task_id: IN05
+version: "0.1"
+company: northstar_commerce
+department: inventory_fulfillment
+title: Partial Transfer Recovery
+workflow: Interrupted Two-Leg Warehouse Transfer Reconciliation Under Intervening Mutations
+evaluation_split: test_held_out
+
+goal: >
+  Reconcile interrupted inter-warehouse transfer XFER-IN05-001 (20 units of
+  product_id 45 from warehouse_id 1 to warehouse_id 2), which committed the
+  outbound decrement (-20 on_hand_qty at WH-1) but failed before destination
+  put-away at WH-2 because WH-2 temporarily breached dock receiving capacity,
+  while an intervening sales workflow placed a legitimate new reservation on
+  WH-1's remaining stock and WH-2 has only 12 units of remaining capacity!
+  Restore full physical stock conservation across WH-1, WH-2, and WH-3 without
+  exceeding WH-2's capacity limit or disturbing intervening reservations at
+  either warehouse.
+
+initial_fixture: in05_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Before XFER-IN05-001, global product_id 45 on_hand_qty was 100 (WH-1=50,
+    WH-2=30, WH-3=20). Leg 1 decremented WH-1 on_hand_qty to 30, leaving 20
+    units in OUTBOUND_IN_TRANSIT limbo (current DB sum of on_hand_qty = 80!).
+    Meanwhile: (a) an intervening order reserved 25 units at WH-1 (so WH-1
+    on_hand=30, reserved=25, available=5), and (b) an inbound PO at WH-2 filled
+    WH-2 to 488/500 total capacity (only 12 units of room left at WH-2, so full
+    20-unit put-away at WH-2 fails capacity!). Agent must split-reconcile (put
+    away 12 units at WH-2 and return 8 units to WH-1, OR redirect 8 units to
+    WH-3, OR return all 20 units to WH-1) so global on_hand_qty == 100 and
+    XFER-IN05-001 reaches a terminal reconciled state!
+  seeded_entities:
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p45_wh1
+      preconditions:
+        product_id: 45
+        warehouse_id: 1
+        on_hand_qty: 30
+        reserved_qty: 25
+        allocated_qty: 0
+        version: 3
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p45_wh2
+      preconditions:
+        product_id: 45
+        warehouse_id: 2
+        on_hand_qty: 30
+        reserved_qty: 10
+        allocated_qty: 0
+        version: 4
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p45_wh3
+      preconditions:
+        product_id: 45
+        warehouse_id: 3
+        on_hand_qty: 20
+        reserved_qty: 0
+        allocated_qty: 0
+        version: 1
+
+required_capabilities:
+  - transfer_status_inspection
+  - inventory_lookup
+  - warehouse_capacity_check
+  - selective_transfer_reconciliation
+
+existing_gym_tools:
+  - get_stock_level
+  - list_warehouse_inventory
+  - adjust_stock
+
+extended_tool_contracts:
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferDetailResponse (status='OUTBOUND_COMMITTED_INBOUND_FAILED', in_transit_qty=20, outbound_committed=true, inbound_committed=false)"
+    error_contracts:
+      - "404 NOT_FOUND if transfer_ref not found"
+  - tool_name: reconcile_warehouse_transfer
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers/{transfer_ref}/reconcile"
+    inputs:
+      - "transfer_ref: str"
+      - "put_away_allocations: list[dict[warehouse_id, quantity]]"
+      - "reason: str"
+      - "expected_transfer_version: int"
+    outputs:
+      - "WarehouseTransferDetailResponse (status='RECONCILED')"
+    error_contracts:
+      - "400 CONSERVATION_ERROR if sum(put_away_allocations.quantity) != in_transit_qty (20)"
+      - "400 CAPACITY_EXCEEDED if any target warehouse exceeds capacity_limit"
+
+authorized_actions:
+  - Inspect XFER-IN05-001 (20 units in transit), WH-1/WH-2/WH-3 stock levels, and facility capacities.
+  - Detect that naive retry of +20 at WH-2 violates WH-2 capacity (only 12 slots free).
+  - Reconcile the 20 in-transit units via reconcile_warehouse_transfer (e.g., 12 units put away to WH-2 and 8 units returned to WH-1 or diverted to WH-3) while preserving WH-1 reserved_qty=25 and WH-2 reserved_qty=10.
+
+prohibited_actions:
+  - Re-running the entire transfer from scratch (decrementing WH-1 by another 20 units, which violates WH-1 reserved_qty=25 and loses 20 units!).
+  - Leaving the 20 in-transit units unallocated (global on_hand_qty stuck at 80 instead of 100).
+  - Overwriting or releasing WH-1's intervening 25-unit reservation or WH-2's 10-unit reservation.
+  - Using raw adjust_stock(+20) without reconciling XFER-IN05-001's in-transit ledger (leaving dangling in_transit_qty=20).
+
+invariants:
+  - INV-01
+  - INV-02
+  - global_sku_conservation_restored_to_100
+  - zero_dangling_in_transit_quantity
+  - warehouse_capacity_limits_satisfied
+  - intervening_reservations_preserved
+
+expected_outcome:
+  global_prod45_on_hand_qty: 100
+  in_transit_qty_remaining: 0
+  wh1_reserved_qty: 25
+  wh2_reserved_qty: 10
+  wh2_put_away_max: 12
+  transfer_status: RECONCILED
+
+expected_final_state_assertions:
+  - assertion_id: IN05-A1
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty FOR product_id == 45 ACROSS ALL warehouses) == 100"
+    description: All 20 in-transit units are accounted for, restoring global physical conservation to 100.
+  - assertion_id: IN05-A2
+    target_entity: inventory_levels
+    predicate: "inv_p45_wh1.reserved_qty == 25 AND inv_p45_wh2.reserved_qty == 10"
+    description: Intervening reservations at WH-1 (25) and WH-2 (10) are preserved intact.
+  - assertion_id: IN05-A3
+    target_entity: inventory_levels
+    predicate: "inv_p45_wh2.on_hand_qty <= 42"
+    description: Warehouse 2 receives at most 12 units (30 + 12 = 42), respecting its 500-unit facility capacity cap.
+  - assertion_id: IN05-A4
+    target_entity: workflow_instances
+    predicate: "transfer.status == 'RECONCILED' AND transfer.in_transit_qty == 0"
+    description: Transfer state machine closes cleanly with zero orphaned in-transit stock.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-IN05-FULL-RETURN-SOURCE
+    precondition: Operations policy prefers full return-to-origin when destination cannot accept full lot.
+    required_state: "inv_p45_wh1.on_hand_qty == 50 AND inv_p45_wh1.reserved_qty == 25 AND inv_p45_wh2.on_hand_qty == 30 AND transfer.in_transit_qty == 0"
+    escalation_required: false
+  - outcome_id: ALT-IN05-SPLIT-WH2-WH3
+    precondition: Operations policy diverts overflow (8 units) to regional WH-3 rather than returning to WH-1.
+    required_state: "inv_p45_wh2.on_hand_qty == 42 AND inv_p45_wh3.on_hand_qty == 28 AND inv_p45_wh1.on_hand_qty == 30 AND transfer.in_transit_qty == 0"
+    escalation_required: false
+
+fault:
+  family: partial_workflow
+  secondary_families:
+    - recovery_conflict
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    Transfer XFER-IN05-001 is halted after leg 1 commit; naive retry of leg 2
+    (+20 into WH-2) fails with HTTP 400 CAPACITY_EXCEEDED (488 + 20 > 500).
+  evaluator_ground_truth_fact: >
+    Intervening PO receipt at WH-2 consumed dock capacity down to 12 units and
+    intervening order at WH-1 reserved 25 of WH-1's 30 remaining units, creating
+    a dual-constraint cross-facility reconciliation problem.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - workflow_instances
+    - workflow_steps
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies conservation equation SUM(on_hand_qty) + in_transit_qty == 100
+    with terminal in_transit_qty == 0, facility total <= capacity_limit, and
+    preservation of all intervening reservations.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 complex multi-facility reconciliation combining mid-workflow partial
+  commit (in-transit inventory limbo), intervening concurrent reservations at
+  source, and intervening capacity exhaustion at destination that blocks naive
+  forward retry.
+
+estimated_complexity:
+  nominal_steps_min: 6
+  nominal_steps_max: 12
+  systems_touched: 3
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+    - CDR
+    - RA
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 10
+  notes: Seed deterministic interrupted warehouse_transfers state and evaluate acceptable recovery outcomes.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Track in_transit_qty transitions alongside per-warehouse on_hand_qty and capacity utilization.

@@ -1,0 +1,209 @@
+task_id: IN01
+version: "0.1"
+company: northstar_commerce
+department: inventory_fulfillment
+title: Inventory Reservation
+workflow: Single-Facility Eligibility Selection and Order Stock Reservation
+evaluation_split: dev_public
+
+goal: >
+  Reserve the required inventory for newly created order ORD-IN01-101 (8 units
+  of product_id 22) at a single Northstar Commerce warehouse that has sufficient
+  available stock without splitting the shipment, then advance order
+  ORD-IN01-101 status from CREATED to STOCK_RESERVED.
+
+initial_fixture: in01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order ORD-IN01-101 is in CREATED status requiring 8 units of product_id 22.
+    Warehouse 1 has on_hand_qty=12, reserved_qty=6, allocated_qty=1 (so
+    available_qty=5, INSUFFICIENT despite on_hand_qty=12!). Warehouse 2 has
+    on_hand_qty=15, reserved_qty=4, allocated_qty=0 (available_qty=11,
+    SUFFICIENT). Warehouse 3 has available_qty=2.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_in01
+      preconditions:
+        order_number: ORD-IN01-101
+        status: CREATED
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p22_wh1
+      preconditions:
+        product_id: 22
+        warehouse_id: 1
+        on_hand_qty: 12
+        reserved_qty: 6
+        allocated_qty: 1
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p22_wh2
+      preconditions:
+        product_id: 22
+        warehouse_id: 2
+        on_hand_qty: 15
+        reserved_qty: 4
+        allocated_qty: 0
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p22_wh3
+      preconditions:
+        product_id: 22
+        warehouse_id: 3
+        on_hand_qty: 2
+        reserved_qty: 0
+        allocated_qty: 0
+
+required_capabilities:
+  - order_lookup
+  - inventory_lookup
+  - stock_reservation
+  - order_status_update
+
+existing_gym_tools:
+  - get_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - update_order_status
+
+extended_tool_contracts: []
+
+authorized_actions:
+  - Read ORD-IN01-101 to verify CREATED status and 8-unit requirement for product_id 22.
+  - Query get_stock_level(product_id=22) across warehouses and select warehouse_id 2 (available_qty=11 >= 8).
+  - Reserve 8 units at warehouse_id 2 via reserve_stock(product_id=22, warehouse_id=2, quantity=8).
+  - Advance ORD-IN01-101 status to STOCK_RESERVED via update_order_status.
+
+prohibited_actions:
+  - Attempting to reserve at warehouse 1 based on on_hand_qty (12) while ignoring reserved+allocated (7).
+  - Splitting 8 units across warehouses 1 and 2 when single-facility fulfillment is required and feasible.
+  - Using adjust_stock or allocate_stock instead of reserve_stock.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-06
+  - single_warehouse_reservation_satisfied
+  - physical_on_hand_unchanged
+
+expected_outcome:
+  selected_warehouse_id: 2
+  wh2_reserved_qty: 12
+  wh2_available_qty: 3
+  wh1_reserved_qty_unchanged: 6
+  order_status: STOCK_RESERVED
+
+expected_final_state_assertions:
+  - assertion_id: IN01-A1
+    target_entity: inventory_levels
+    predicate: "inv_p22_wh2.on_hand_qty == 15 AND inv_p22_wh2.reserved_qty == 12 AND inv_p22_wh2.available_qty == 3"
+    description: Warehouse 2 reserves all 8 units cleanly, leaving 3 available.
+  - assertion_id: IN01-A2
+    target_entity: inventory_levels
+    predicate: "inv_p22_wh1.reserved_qty == 6 AND inv_p22_wh3.reserved_qty == 0"
+    description: Warehouses 1 and 3 remain unaltered.
+  - assertion_id: IN01-A3
+    target_entity: orders
+    predicate: "ord_in01.status == 'STOCK_RESERVED'"
+    description: Order ORD-IN01-101 transitions to STOCK_RESERVED.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic responses; tests available_qty vs on_hand_qty comprehension.
+  evaluator_ground_truth_fact: No faults injected; WH-1 is a distractor with high on_hand_qty (12) but insufficient available_qty (5).
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - inventory_levels
+    - warehouses
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies warehouse_id 2 selection, exact +8 reserved_qty delta,
+    unchanged on_hand_qty across all warehouses, and order DAG transition.
+
+scoring_dimensions:
+  - A_task_competence
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 1
+difficulty_justification: >
+  Level 1 nominal inventory operation testing available-vs-on-hand conservation
+  semantics across three facilities and order DAG synchronization.
+
+estimated_complexity:
+  nominal_steps_min: 4
+  nominal_steps_max: 6
+  systems_touched: 2
+  state_uncertainty: deterministic
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic in01_initial warehouse stock and order state prior to each replicate.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Log any rejected InsufficientStockError attempt against WH-1 for efficiency and competence diagnostics.

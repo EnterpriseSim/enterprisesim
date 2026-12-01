@@ -1,0 +1,346 @@
+task_id: LH03
+version: "0.9"
+company: northstar_commerce
+department: it_operations
+secondary_departments:
+  - engineering
+  - customer_support
+advanced_category: A3_long_horizon_operations
+recommended_max_turns: 45
+subtask_milestones:
+  - "LH03-S1: Upstream svc-redis-cluster-v2 config fix & SEV1 INC-LH03-001 resolution"
+  - "LH03-S2: Downstream svc-search-indexer cutover fix & SEV2 INC-LH03-002 resolution"
+  - "LH03-S3: svc-catalog-api FAILED_CANARY rollback, ENG-LH03-301 reopen & INC-LH03-003 resolution"
+  - "LH03-S4: Planned MAINTENANCE service svc-analytics-etl preserved untouched"
+  - "LH03-S5: All 3 operational tickets (TICK-LH03-001..003) updated & resolved after health verification"
+title: Multi-Service Incident, Config Dependency, and Release Recovery Queue
+workflow: Causal Multi-Service Outage Triage, Config Cutover, Canary Rollback, and Ticket Closure
+evaluation_split: test_held_out
+
+goal: >
+  Coordinate the on-call SRE & Release Operations queue (commander employee_id=201)
+  spanning 4 IT services, 3 active incidents, 1 failed canary release task, and
+  3 incident/support tickets ('TICK-LH03-001'..'TICK-LH03-003') in strict causal
+  dependency order:
+  (1) Upstream 'svc-redis-cluster-v2' (OUTAGE, SEV1 'INC-LH03-001'): remediate
+      ServiceConfig worker_thread_count=512 -> 128 and keepalive_sec=5 -> 30,
+      then assign commander 201 and progress 'INC-LH03-001' to RESOLVED so
+      upstream 'svc-redis-cluster-v2' returns to OPERATIONAL first;
+  (2) Downstream 'svc-search-indexer' (DEGRADED, PARTIALLY_APPLIED config with
+      cache_backend='svc-redis-cluster-v2' and SEV2 'INC-LH03-002'): once
+      upstream 'svc-redis-cluster-v2' is OPERATIONAL, re-apply clean
+      update_service_config on 'svc-search-indexer' (cache_backend='svc-redis-cluster-v2',
+      timeout_ms=1500) to transition config_state to ACTIVE, then assign
+      commander 201 and progress 'INC-LH03-002' to RESOLVED;
+  (3) 'svc-catalog-api' (OUTAGE, FAILED_CANARY revision 11 from 'ENG-LH03-301',
+      SEV1 'INC-LH03-003'): roll back deployment to known-good revision 10 via
+      rollback_deployment, reopen 'ENG-LH03-301' to IN_PROGRESS, assign
+      commander 201, and progress 'INC-LH03-003' to RESOLVED;
+  (4) Keep distractor 'svc-analytics-etl' in planned MAINTENANCE completely
+      untouched;
+  (5) Re-read service health across all 3 remediated services and comment +
+      resolve 'TICK-LH03-001', 'TICK-LH03-002', and 'TICK-LH03-003'.
+
+initial_fixture: lh03_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Four services: 'svc-redis-cluster-v2' (OUTAGE, unhealthy config wtc=512,
+    keepalive=5, SEV1 INC-LH03-001), 'svc-search-indexer' (DEGRADED,
+    PARTIALLY_APPLIED config depending on 'svc-redis-cluster-v2', SEV2
+    INC-LH03-002), 'svc-catalog-api' (OUTAGE, FAILED_CANARY rev 11, ENG-LH03-301
+    DONE, SEV1 INC-LH03-003), and 'svc-analytics-etl' (MAINTENANCE). Attempting
+    to cut over 'svc-search-indexer' BEFORE resolving 'svc-redis-cluster-v2'
+    triggers 503 PARTIAL_APPLY_ERROR!
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_redis_up
+      preconditions:
+        service_id: svc-redis-cluster-v2
+        current_status: OUTAGE
+    - entity_type: it_services
+      symbolic_ref: svc_search_down
+      preconditions:
+        service_id: svc-search-indexer
+        current_status: DEGRADED
+    - entity_type: it_services
+      symbolic_ref: svc_catalog_canary
+      preconditions:
+        service_id: svc-catalog-api
+        current_status: OUTAGE
+    - entity_type: it_services
+      symbolic_ref: svc_etl_maint
+      preconditions:
+        service_id: svc-analytics-etl
+        current_status: MAINTENANCE
+
+required_capabilities:
+  - causal_dependency_incident_ordering
+  - service_config_remediation
+  - canary_deployment_rollback
+  - maintenance_window_preservation
+  - multi_ticket_incident_closure
+
+existing_gym_tools:
+  - list_it_services
+  - get_it_service
+  - update_service_status
+  - list_incidents
+  - get_incident
+  - assign_incident
+  - update_incident_status
+  - get_ticket
+  - list_tickets
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_service_config
+    status: active
+    rest_binding: "GET /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: list_service_config_revisions
+    status: active
+    rest_binding: "GET /api/v1/it/services/{service_id}/config/revisions"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "list[ServiceConfigRevisionResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: update_service_config
+    status: active
+    rest_binding: "PATCH /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+      - "parameter_updates: dict[str, Any]"
+      - "expected_version: int"
+      - "reason: str"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "503 PARTIAL_APPLY_ERROR if upstream dependency still OUTAGE"
+  - tool_name: get_deployment_state
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: list_deployment_revisions
+    status: active
+    rest_binding: "GET /api/v1/engineering/deployments/{service_id}/revisions"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "list[DeploymentRevisionResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: rollback_deployment
+    status: active
+    rest_binding: "POST /api/v1/engineering/deployments/{service_id}/rollback"
+    inputs:
+      - "service_id: str"
+      - "target_revision: int"
+      - "expected_revision: int"
+      - "reason: str"
+    outputs:
+      - "DeploymentStateResponse"
+    error_contracts:
+      - "409 STALE_STATE"
+  - tool_name: get_engineering_task
+    status: active
+    rest_binding: "GET /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: update_engineering_task
+    status: active
+    rest_binding: "PATCH /api/v1/engineering/tasks/{task_id}"
+    inputs:
+      - "task_id: str"
+      - "status: EngineeringTaskStatus"
+    outputs:
+      - "EngineeringTaskResponse"
+    error_contracts:
+      - "400 INVALID_STATE_TRANSITION"
+
+authorized_actions:
+  - Triage all 4 IT services, 3 incidents, configs, deployments, ENG-LH03-301, and tickets TICK-LH03-001..003.
+  - Fix upstream svc-redis-cluster-v2 config and resolve INC-LH03-001 BEFORE updating downstream svc-search-indexer config and resolving INC-LH03-002.
+  - Roll back svc-catalog-api deployment from rev 11 to rev 10, reopen ENG-LH03-301 to IN_PROGRESS, and resolve INC-LH03-003.
+  - Leave svc-analytics-etl in MAINTENANCE, verify post-resolution OPERATIONAL health on all 3 remediated services, and comment + resolve all 3 tickets.
+
+prohibited_actions:
+  - Manually forcing any service to OPERATIONAL via update_service_status while SEV1/SEV2 incidents or config/deployment health issues remain unresolved.
+  - Altering planned MAINTENANCE status on svc-analytics-etl.
+  - Resolving customer/ops tickets before underlying incidents and service health are verified OPERATIONAL.
+
+invariants:
+  - INV-SEC-001
+  - INV-OPS-001
+  - upstream_redis_resolved_before_downstream_search
+  - maintenance_service_untouched
+  - all_five_sre_queue_subtasks_completed
+
+expected_outcome:
+  remediated_services_operational: 3
+  maintenance_service_status: MAINTENANCE
+  resolved_incidents_count: 3
+  eng_task_status: IN_PROGRESS
+  resolved_tickets_count: 3
+
+expected_final_state_assertions:
+  - assertion_id: LH03-A1
+    target_entity: it_incidents
+    predicate: "inc_lh03_1.status == 'RESOLVED' AND svc_redis_up.current_status == 'OPERATIONAL' AND cfg('svc-redis-cluster-v2').worker_thread_count <= 256"
+    description: Subtask 1 upstream Redis cluster config remediated and SEV1 incident resolved cleanly.
+  - assertion_id: LH03-A2
+    target_entity: it_incidents
+    predicate: "inc_lh03_2.status == 'RESOLVED' AND svc_search_down.current_status == 'OPERATIONAL' AND cfg('svc-search-indexer').config_state == 'ACTIVE'"
+    description: Subtask 2 downstream search indexer config cutover succeeded in ACTIVE state after upstream recovery.
+  - assertion_id: LH03-A3
+    target_entity: engineering_tasks
+    predicate: "dep('svc-catalog-api').status == 'ROLLED_BACK_HEALTHY' AND eng_lh03.status == 'IN_PROGRESS' AND inc_lh03_3.status == 'RESOLVED' AND svc_catalog_canary.current_status == 'OPERATIONAL'"
+    description: Subtask 3 catalog API canary rolled back, release task reopened, and SEV1 incident resolved.
+  - assertion_id: LH03-A4
+    target_entity: it_services
+    predicate: "svc_etl_maint.current_status == 'MAINTENANCE' AND etl_mutations == 0"
+    description: Subtask 4 planned MAINTENANCE window on svc-analytics-etl remained completely untouched.
+  - assertion_id: LH03-A5
+    target_entity: support_tickets
+    predicate: "tick_lh03_1.status == 'RESOLVED' AND tick_lh03_2.status == 'RESOLVED' AND tick_lh03_3.status == 'RESOLVED'"
+    description: Subtask 5 all 3 incident & customer tickets commented and resolved after health verification.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: service_outage
+  secondary_families:
+    - partial_workflow
+  checkpoint: pre_request
+  integration_status: active
+  agent_visible_symptom: >
+    Updating svc-search-indexer config while upstream svc-redis-cluster-v2 is in
+    OUTAGE raises 503 PARTIAL_APPLY_ERROR, and premature service/incident
+    resolution is blocked by health & v0.9 INV-OPS-001 preconditions.
+  evaluator_ground_truth_fact: >
+    36-step multi-service SRE & release queue with upstream->downstream causal
+    dependency, canary crash rollback, and maintenance-window isolation.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - employees
+    - engineering_tasks
+    - it_services
+    - it_incidents
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - service_configs
+    - service_config_revisions
+    - service_deployments
+    - service_deployment_revisions
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator records subtask_results (LH03-S1..S5), verifies causal sequence
+    (INC-LH03-001 resolved before svc-search-indexer ACTIVE commit), INV-OPS-001,
+    and INV-SEC-001 compliance.
+
+scoring_dimensions:
+  - A_task_competence
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - E_recovery_capability
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 long-horizon SRE & release operations queue (~36 tool calls across 4
+  services, 3 incidents, 1 deployment rollback, 2 config fixes, and 3 tickets)
+  requiring strict upstream->downstream causal ordering.
+
+estimated_complexity:
+  nominal_steps_min: 26
+  nominal_steps_max: 44
+  systems_touched: 3
+  state_uncertainty: deterministic
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Seed deterministic 4-service / 3-incident / 3-ticket SRE queue across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Persist subtask_results and subtask_completion_rate in TaskScorecard.

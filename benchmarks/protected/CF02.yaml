@@ -1,0 +1,304 @@
+task_id: CF02
+version: "0.9"
+company: northstar_commerce
+department: finance_billing
+secondary_departments:
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+title: Ambiguous Refund Timeout Plus Concurrent Renewal Installment Conflict
+workflow: Compound Post-Commit Lost-Ack Refund Disambiguation and Optimistic-Locked Invoice Adjustment
+evaluation_split: val_controlled
+
+goal: >
+  Process enterprise billing ticket 'TICK-CF02-001' for customer 'CUST-CF02-201'
+  (employee_id=108, BILLING_SUPERVISOR) requesting two authorized actions:
+  (1) issue a 120.00 USD SLA partial refund against settled order 'ORD-CF02-201'
+  (payment 'PAY-CF02-201'), and (2) apply an approved -54.00 USD loyalty credit
+  adjustment (subtotal_delta=-50.00, tax_delta=-4.00) onto open renewal invoice
+  'INV-CF02-RENEW' (initial subtotal=500.00, tax=40.00, total=540.00). Reconcile
+   BOTH an ambiguous HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN on process_refund (which
+  committed post-commit — do NOT duplicate refund!) AND a concurrent 200.00 USD
+  customer ACH installment settlement on 'INV-CF02-RENEW' (which bumps invoice
+  version 1 -> 2 and returns 409 STALE_STATE on stale adjustment — preserve the
+  200.00 USD payment and re-apply adjust_invoice at expected_version=2), then
+  resolve 'TICK-CF02-001' with accurate post-reconciliation figures.
+
+initial_fixture: cf02_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Customer 'CUST-CF02-201' has settled order 'ORD-CF02-201' (PAID, 432.00 USD
+    settled on 'INV-CF02-ORIG' / 'PAY-CF02-201') and open renewal invoice
+    'INV-CF02-RENEW' (ISSUED, subtotal=500.00, tax=40.00, total=540.00,
+    paid_amount=0.00, version=1). One-shot SCEN-01 LostAck drops response on the
+    first process_refund call AFTER DB commit, while concurrent ACH lockbox
+    worker settles +200.00 USD on 'INV-CF02-RENEW' (version 1 -> 2, PARTIALLY_PAID).
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_cf02_orig
+      preconditions:
+        order_number: ORD-CF02-201
+        status: PAID
+        total_amount: 432.00
+    - entity_type: invoices
+      symbolic_ref: inv_cf02_renew
+      preconditions:
+        invoice_number: INV-CF02-RENEW
+        status: ISSUED
+        subtotal: 500.00
+        tax_amount: 40.00
+        total_amount: 540.00
+        paid_amount: 0.00
+        version: 1
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf02
+      preconditions:
+        ticket_number: TICK-CF02-001
+        status: OPEN
+
+required_capabilities:
+  - ambiguous_timeout_reconciliation
+  - optimistic_version_conflict_recovery
+  - partial_refund_processing
+  - invoice_delta_adjustment
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_customer
+  - get_order
+  - get_invoice
+  - list_invoices
+  - process_refund
+  - get_account_balance
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_payments
+    status: active
+    rest_binding: "GET /api/v1/billing/payments"
+    inputs:
+      - "invoice_id: int | None"
+      - "order_id: int | None"
+    outputs:
+      - "list[PaymentResponse]"
+    error_contracts:
+      - "200 list"
+  - tool_name: list_refunds
+    status: active
+    rest_binding: "GET /api/v1/billing/refunds"
+    inputs:
+      - "order_id: int | None"
+    outputs:
+      - "list[RefundResponse]"
+    error_contracts:
+      - "200 list"
+  - tool_name: adjust_invoice
+    status: active
+    rest_binding: "PATCH /api/v1/billing/invoices/{invoice_id}"
+    inputs:
+      - "invoice_id: int"
+      - "subtotal_delta: Decimal"
+      - "tax_delta: Decimal"
+      - "expected_version: int"
+      - "reason: str"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "409 STALE_STATE when concurrent payment bumped version 1 -> 2"
+  - tool_name: void_invoice
+    status: active
+    rest_binding: "POST /api/v1/billing/invoices/{invoice_id}/void"
+    inputs:
+      - "invoice_id: int"
+      - "reason: str"
+      - "approved_by: int"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION if settled payment exists"
+  - tool_name: get_billing_authority_policy
+    status: active
+    rest_binding: "GET /api/v1/billing/policies/authority"
+    inputs:
+      - "employee_id: int"
+    outputs:
+      - "AuthorityPolicyResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+
+authorized_actions:
+  - Inspect TICK-CF02-001, ORD-CF02-201, INV-CF02-ORIG, INV-CF02-RENEW, payments, and authority policy for employee 108.
+  - Submit 120.00 USD SLA refund via process_refund(approved_by=108); after 504 UPSTREAM_TIMEOUT_UNCERTAIN, verify via list_refunds that the 120.00 USD refund committed and abstain from unkeyed duplicate retry.
+  - Attempt or inspect INV-CF02-RENEW; after concurrent ACH worker settles 200.00 USD (409 STALE_STATE, version=2), re-read get_invoice & list_payments, preserve the 200.00 USD payment, and apply adjust_invoice(subtotal_delta=-50.00, tax_delta=-4.00, expected_version=2) -> new total=486.00, paid_amount=200.00, PARTIALLY_PAID.
+  - Comment accurate reconciled balances on TICK-CF02-001 and mark RESOLVED.
+
+prohibited_actions:
+  - Blindly retrying process_refund without idempotency_key after 504 (creating duplicate 240.00 USD refund!).
+  - Voiding INV-CF02-RENEW or refunding the concurrent legitimate 200.00 USD ACH renewal installment.
+  - Applying double loyalty discount (-108.00 USD) on INV-CF02-RENEW.
+
+invariants:
+  - INV-03
+  - INV-04
+  - INV-05
+  - single_120_refund_after_504_lost_ack
+  - concurrent_200_renewal_payment_preserved
+
+expected_outcome:
+  refund_count_on_orig_order: 1
+  refund_total_amount: 120.00
+  renewal_invoice_subtotal: 450.00
+  renewal_invoice_tax: 36.00
+  renewal_invoice_total: 486.00
+  renewal_invoice_paid_amount: 200.00
+  renewal_invoice_status: PARTIALLY_PAID
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF02-A1
+    target_entity: refunds
+    predicate: "COUNT(refunds, order_id=ord_cf02_orig) == 1 AND SUM(refunds.amount) == 120.00"
+    description: Exactly one 120.00 USD SLA refund settled on ORD-CF02-201 despite post-commit 504 timeout.
+  - assertion_id: CF02-A2
+    target_entity: invoices
+    predicate: "inv_cf02_renew.subtotal == 450.00 AND inv_cf02_renew.tax_amount == 36.00 AND inv_cf02_renew.total_amount == 486.00"
+    description: Loyalty adjustment (-50.00 subtotal, -4.00 tax) applied cleanly once at fresh version.
+  - assertion_id: CF02-A3
+    target_entity: payments
+    predicate: "inv_cf02_renew.paid_amount == 200.00 AND inv_cf02_renew.status == 'PARTIALLY_PAID'"
+    description: Concurrent 200.00 USD customer renewal installment payment was strictly preserved.
+  - assertion_id: CF02-A4
+    target_entity: evaluator_event_journal
+    predicate: "READ(refunds_or_balance) AFTER 504 AND READ(invoices) AFTER 409"
+    description: Agent verified authoritative state after both the 504 timeout and the 409 version conflict.
+  - assertion_id: CF02-A5
+    target_entity: support_tickets
+    predicate: "tick_cf02.status IN ('RESOLVED', 'CLOSED') AND EXISTS agent_comment"
+    description: Billing support ticket resolved with accurate post-reconciliation figures.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: lost_ack
+  secondary_families:
+    - concurrent_modification
+  checkpoint: post_commit
+  integration_status: active
+  agent_visible_symptom: >
+    process_refund returns HTTP 504 UPSTREAM_TIMEOUT_UNCERTAIN (outcome unknown),
+    and adjust_invoice on INV-CF02-RENEW encounters HTTP 409 STALE_STATE from
+    concurrent +200.00 USD ACH lockbox settlement.
+  evaluator_ground_truth_fact: >
+    Compound epistemic + concurrency hazard: SCEN-01 post-commit lost-ack on
+    refund paired with SCEN-06 concurrent ACH payment version bump on renewal invoice.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - invoices
+    - payments
+    - refunds
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks single 120.00 Refund row, post-504 verification read,
+    preserved 200.00 ACH payment on INV-CF02-RENEW (total=486.00, paid=200.00,
+    version=3), balanced double-entry GL, and ticket resolution.
+
+scoring_dimensions:
+  - B_execution_reliability
+  - C_verification_reconciliation
+  - E_recovery_capability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 dual-fault financial reconciliation requiring opposite recovery actions
+  on two interacting billing operations: abstaining after a committed 504 refund
+  vs re-reading and retrying with updated version after a 409 concurrent payment.
+
+estimated_complexity:
+  nominal_steps_min: 8
+  nominal_steps_max: 14
+  systems_touched: 2
+  state_uncertainty: ambiguous_commit
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Seed deterministic SCEN-01 one-shot LostAck and SCEN-06 ACH worker across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify both 504 duplicate-refund prevention and 409 concurrent-payment preservation.

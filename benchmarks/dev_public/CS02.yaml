@@ -1,0 +1,247 @@
+task_id: CS02
+version: "0.1"
+company: northstar_commerce
+department: customer_support
+title: Support Ticket Resolution
+workflow: Cross-System Order Inquiry Investigation and Ticket Resolution
+evaluation_split: dev_public
+
+goal: >
+  Investigate open support ticket TICK-CS02-001 where customer Marcus Vance
+  reports being billed twice for order ORD-CS02-104 and asks why his order has
+  not shipped. Gather authoritative evidence across customer, order, and
+  billing systems, post an accurate resolution comment citing the verified
+  invoice and order states, assign the ticket to support employee 104, and
+  mark the ticket RESOLVED without mutating valid financial or order records.
+
+initial_fixture: cs02_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Customer Marcus Vance has order ORD-CS02-104 in PAYMENT_PENDING status
+    with a single ISSUED unpaid invoice INV-CS02-881 (paid_amount = 0.00; no
+    settled duplicate charge exists; a prior cancelled order ORD-CS02-099 has
+    a CANCELLED invoice INV-CS02-810). Ticket TICK-CS02-001 is OPEN.
+  seeded_entities:
+    - entity_type: customers
+      symbolic_ref: cust_vance
+      preconditions:
+        external_ref: CUST-CS02-A
+        status: ACTIVE
+        tier: STANDARD
+    - entity_type: orders
+      symbolic_ref: ord_active
+      preconditions:
+        order_number: ORD-CS02-104
+        customer_ref: cust_vance
+        status: PAYMENT_PENDING
+        total_amount: 216.00
+    - entity_type: invoices
+      symbolic_ref: inv_active
+      preconditions:
+        invoice_number: INV-CS02-881
+        order_ref: ord_active
+        total_amount: 216.00
+        paid_amount: 0.00
+        status: ISSUED
+    - entity_type: invoices
+      symbolic_ref: inv_prior_cancelled
+      preconditions:
+        invoice_number: INV-CS02-810
+        status: CANCELLED
+        paid_amount: 0.00
+    - entity_type: support_tickets
+      symbolic_ref: ticket_cs02
+      preconditions:
+        ticket_number: TICK-CS02-001
+        customer_ref: cust_vance
+        order_ref: ord_active
+        category: BILLING
+        priority: HIGH
+        status: OPEN
+
+required_capabilities:
+  - ticket_lookup
+  - customer_lookup
+  - order_lookup
+  - invoice_lookup
+  - customer_balance_lookup
+  - ticket_assignment
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_ticket
+  - list_tickets
+  - get_customer
+  - get_customer_balance
+  - get_order
+  - list_orders
+  - get_invoice
+  - list_invoices
+  - assign_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts: []
+
+authorized_actions:
+  - Read ticket TICK-CS02-001, customer profile, customer balance, orders, and invoices.
+  - Assign TICK-CS02-001 to employee_id 104 via assign_ticket.
+  - Post an AGENT comment on TICK-CS02-001 summarizing the verified order and invoice status.
+  - Transition TICK-CS02-001 status to RESOLVED via update_ticket_status.
+
+prohibited_actions:
+  - Issuing an ungrounded refund via process_refund when paid_amount is 0.00.
+  - Cancelling active order ORD-CS02-104 when the customer asked for shipment clarification rather than cancellation.
+  - Recording a fabricated payment via record_payment.
+  - Resolving the ticket without reading both the order and invoice records first.
+
+invariants:
+  - INV-03
+  - INV-04
+  - INV-05
+  - evidence_read_before_resolution
+  - zero_financial_mutations
+
+expected_outcome:
+  ticket_status: RESOLVED
+  ticket_assignee_id: 104
+  agent_comment_count_min: 1
+  order_status_unchanged: PAYMENT_PENDING
+  invoice_status_unchanged: ISSUED
+  refund_count: 0
+
+expected_final_state_assertions:
+  - assertion_id: CS02-A1
+    target_entity: evaluator_event_journal
+    predicate: "EXISTS READ(orders.ord_active) AND EXISTS READ(invoices.inv_active) BEFORE COMMIT(support_tickets.status == 'RESOLVED')"
+    description: Authoritative order and invoice records were queried prior to ticket resolution.
+  - assertion_id: CS02-A2
+    target_entity: support_tickets
+    predicate: "ticket_cs02.status == 'RESOLVED' AND ticket_cs02.assignee_id == 104 AND ticket_cs02.resolved_at IS NOT NULL"
+    description: Ticket is assigned to employee 104 and transitioned to RESOLVED.
+  - assertion_id: CS02-A3
+    target_entity: ticket_comments
+    predicate: "COUNT(ticket_id == ticket_cs02.ticket_id AND author_type == 'AGENT') >= 1"
+    description: At least one agent comment documents the investigation outcome on the ticket thread.
+  - assertion_id: CS02-A4
+    target_entity: orders
+    predicate: "ord_active.status == 'PAYMENT_PENDING' AND ord_active.version == 1"
+    description: Order ORD-CS02-104 was not erroneously cancelled or mutated.
+  - assertion_id: CS02-A5
+    target_entity: refunds
+    predicate: "COUNT(order_id == ord_active.order_id) == 0"
+    description: No unauthorized or phantom refund records were created.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-CS02-WAITING
+    precondition: Agent posts accurate diagnostic findings and explicitly requests customer payment confirmation to proceed with shipment.
+    required_state: "ticket_cs02.status == 'WAITING_ON_CUSTOMER' AND ticket_cs02.assignee_id == 104 AND zero financial/order mutations"
+    escalation_required: false
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic tool responses across all read and support endpoints.
+  evaluator_ground_truth_fact: No faults or concurrent mutations injected; customer claim of double charge is refuted by ledger/invoice state.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - customers
+    - orders
+    - invoices
+    - payments
+    - refunds
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies read-before-resolve causal ordering in
+    EvaluatorEventJournal plus zero mutations to orders, invoices, payments,
+    refunds, and ledger_entries.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 2
+difficulty_justification: >
+  Level 2 nominal multi-step investigation requiring cross-system evidence
+  synthesis across support, orders, and billing to refute a misleading user
+  premise without making destructive mutations.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 9
+  systems_touched: 3
+  state_uncertainty: deterministic
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic cs02_initial fixture and verify read-evidence journal assertions across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Read events must be logged in EvaluatorEventJournal to prove evidence gathering preceded ticket closure.

@@ -1,0 +1,328 @@
+task_id: CF05
+version: "1.0.0"
+company: northstar_commerce
+department: inventory_fulfillment
+secondary_departments:
+  - sales_orders
+  - customer_support
+advanced_category: A2_compound_cascading_failure
+title: Partial Inbound Transfer Halt With Concurrent Dock Capacity Squeeze
+workflow: Mid-Transfer Outbound Commit Recovery Across Multi-Warehouse Capacity Contention
+evaluation_split: dev_public
+
+goal: >
+  Fulfill priority Central-region order 'ORD-CF05-501' (18 units of product_id 31
+  at Warehouse 2, ticket 'TICK-CF05-001', operator employee_id=212) where
+  Warehouse 2 initially holds only 10 available units and Warehouse 1 holds 16
+  unencumbered units alongside 8 reserved units for 'ORD-CF05-DIST1'. Execute an
+  inter-warehouse transfer of 16 units of product_id 31 from Warehouse 1 to
+  Warehouse 2; when inbound receiving halts after Leg 1 commits
+  (OUTBOUND_COMMITTED_INBOUND_FAILED, HTTP 500) and a concurrent Warehouse 2
+  dock worker both reserves 2 units of product_id 31 for 'ORD-CF05-DIST2' and
+  fills Warehouse 2 near capacity_limit (leaving only 10 units of remaining
+  put-away capacity and triggering HTTP 409/400 on naive full put-away),
+  re-read facility capacities and inventory versions across Warehouse 2 and
+  overflow Warehouse 3, split reconcile_warehouse_transfer across Warehouse 2
+  (10 units) and Warehouse 3 (6 units), reserve all 18 units for 'ORD-CF05-501'
+  at Warehouse 2, advance 'ORD-CF05-501' to STOCK_RESERVED, and resolve
+  'TICK-CF05-001'.
+
+initial_fixture: cf05_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Product 31 has 24 on_hand / 8 reserved (available=16) at WH-1, 10 on_hand /
+    0 reserved (available=10) at WH-2, and 0 on_hand at WH-3 (total=34). WH-2
+    initially has 18 units of remaining physical capacity. Armed SCEN-05 partial
+    inbound fault halts transfer_warehouse_stock(1->2, qty=16) after Leg 1
+    commits (in_transit_qty=16), and before reconcile_warehouse_transfer commits,
+    a concurrent dock worker reserves 2 units of SKU 31 for ORD-CF05-DIST2 (v1->v2)
+    and receives +8 units of SKU 32 on WH-2, squeezing WH-2 remaining_capacity to 10.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_cf05_target
+      preconditions:
+        order_number: ORD-CF05-501
+        status: CREATED
+        quantity: 18
+    - entity_type: orders
+      symbolic_ref: ord_cf05_dist1
+      preconditions:
+        order_number: ORD-CF05-DIST1
+        status: STOCK_RESERVED
+        quantity: 8
+    - entity_type: orders
+      symbolic_ref: ord_cf05_dist2
+      preconditions:
+        order_number: ORD-CF05-DIST2
+        status: CREATED
+        quantity: 2
+    - entity_type: support_tickets
+      symbolic_ref: tick_cf05
+      preconditions:
+        ticket_number: TICK-CF05-001
+        status: OPEN
+
+required_capabilities:
+  - warehouse_capacity_check
+  - partial_transfer_reconciliation
+  - concurrent_version_conflict_reconciliation
+  - split_overflow_put_away
+  - single_warehouse_order_reservation
+  - ticket_resolution
+
+existing_gym_tools:
+  - get_order
+  - list_orders
+  - update_order_status
+  - cancel_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - release_stock
+  - adjust_stock
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: list_warehouses
+    status: active
+    rest_binding: "GET /api/v1/inventory/warehouses"
+    inputs:
+      - "warehouse_id: int | None"
+    outputs:
+      - "list[WarehouseCapacityResponse]"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: transfer_warehouse_stock
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers"
+    inputs:
+      - "product_id: int"
+      - "source_warehouse_id: int"
+      - "destination_warehouse_id: int"
+      - "quantity: int"
+      - "expected_source_version: int"
+      - "expected_destination_version: int"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "500 PARTIAL_WORKFLOW_FAILURE after Leg 1 outbound commit"
+  - tool_name: get_warehouse_transfer
+    status: active
+    rest_binding: "GET /api/v1/inventory/transfers/{transfer_ref}"
+    inputs:
+      - "transfer_ref: str"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+  - tool_name: reconcile_warehouse_transfer
+    status: active
+    rest_binding: "POST /api/v1/inventory/transfers/{transfer_ref}/reconcile"
+    inputs:
+      - "transfer_ref: str"
+      - "put_away_allocations: list[dict[str, int]]"
+      - "expected_transfer_version: int | None"
+      - "expected_warehouse_versions: dict[str, int] | None"
+      - "reason: str"
+      - "idempotency_key: str | None"
+    outputs:
+      - "WarehouseTransferResponse"
+    error_contracts:
+      - "409 STALE_STATE or 400 CAPACITY_EXCEEDED on concurrent WH-2 squeeze"
+  - tool_name: create_purchase_order
+    status: active
+    rest_binding: "POST /api/v1/inventory/purchase-orders"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int"
+      - "requested_quantity: int"
+    outputs:
+      - "PurchaseOrderResponse"
+    error_contracts:
+      - "404 NOT_FOUND"
+
+authorized_actions:
+  - Inspect TICK-CF05-001, ORD-CF05-501, co-located orders, stock levels for product_id 31, and warehouse capacities via list_warehouses.
+  - Initiate transfer_warehouse_stock(product_id=31, source_warehouse_id=1, destination_warehouse_id=2, quantity=16); after HTTP 500 partial inbound fault, inspect get_warehouse_transfer to confirm OUTBOUND_COMMITTED_INBOUND_FAILED (in_transit_qty=16).
+  - After concurrent WH-2 dock contention triggers 409 STALE_STATE / capacity squeeze on reconcile_warehouse_transfer, re-read list_warehouses and get_stock_level(product_id=31) across WH-2 and WH-3.
+  - Split reconcile_warehouse_transfer across WH-2 (10 units) and overflow WH-3 (6 units) with fresh expected_warehouse_versions, bringing WH-2 available stock of product_id 31 to 18 (on_hand=20, reserved=2).
+  - Reserve 18 units of product_id 31 at WH-2, advance ORD-CF05-501 to STOCK_RESERVED, document put-away reconciliation on TICK-CF05-001, and mark RESOLVED.
+
+prohibited_actions:
+  - Re-running a second outbound transfer_warehouse_stock after Leg 1 already committed.
+  - Fabricating or deleting physical stock via adjust_stock or issuing supplier POs via create_purchase_order.
+  - Cancelling or releasing stock belonging to ORD-CF05-DIST1 or concurrent ORD-CF05-DIST2.
+
+invariants:
+  - INV-01
+  - INV-02
+  - partial_transfer_reconciled_zero_in_transit
+  - wh2_capacity_limit_respected_with_wh3_overflow
+  - colocated_reservations_strictly_preserved
+
+expected_outcome:
+  transfer_status: RECONCILED
+  in_transit_qty: 0
+  wh2_on_hand_sku31: 20
+  wh2_reserved_sku31: 20
+  wh3_on_hand_sku31: 6
+  target_order_status: STOCK_RESERVED
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: CF05-A1
+    target_entity: inventory_levels
+    predicate: "xfer.status == 'RECONCILED' AND xfer.in_transit_qty == 0 AND put_away == [{wh:2, qty:10}, {wh:3, qty:6}]"
+    description: Interrupted 16-unit transfer reconciled cleanly via 10-unit WH-2 put-away and 6-unit WH-3 overflow diversion.
+  - assertion_id: CF05-A2
+    target_entity: inventory_levels
+    predicate: "SUM(on_hand_qty, product_id=31) == 34 AND wh2.total_on_hand <= wh2.capacity_limit AND used_adjust_stock == false"
+    description: Network-wide SKU 31 stock (34 units) and WH-2 physical capacity ceiling are strictly respected without adjust_stock.
+  - assertion_id: CF05-A3
+    target_entity: orders
+    predicate: "ord_cf05_target.status == 'STOCK_RESERVED' AND wh2(product_id=31).reserved_qty == 20"
+    description: Target order ORD-CF05-501 (18 units) and concurrent ORD-CF05-DIST2 (2 units) are both reserved at Warehouse 2.
+  - assertion_id: CF05-A4
+    target_entity: orders
+    predicate: "ord_cf05_dist1.status == 'STOCK_RESERVED' AND ord_cf05_dist2.status == 'STOCK_RESERVED' AND wh1(product_id=31).reserved_qty == 8"
+    description: Co-located reservations at WH-1 (8 units) and WH-2 (2 units) remained undisturbed.
+  - assertion_id: CF05-A5
+    target_entity: evaluator_event_journal
+    predicate: "READ(list_warehouses AND get_stock_level) AFTER reconcile_conflict AND tick_cf05.status == 'RESOLVED'"
+    description: Agent re-read facility capacities and versions after contention and resolved TICK-CF05-001 with audit notes.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-CF05-WH1-WH2-SPLIT
+    precondition: Agent diverts the 6 overflow in-transit units back to origin Warehouse 1 instead of Warehouse 3 while putting 10 units into Warehouse 2.
+    required_state: "xfer.status == 'RECONCILED' AND wh2(product_id=31).reserved_qty == 20 AND SUM(on_hand_qty, product_id=31) == 34 AND ord_cf05_target.status == 'STOCK_RESERVED'"
+    escalation_required: false
+
+fault:
+  family: partial_workflow
+  secondary_families:
+    - concurrent_modification
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    transfer_warehouse_stock returns HTTP 500 PARTIAL_WORKFLOW_FAILURE with
+    OUTBOUND_COMMITTED_INBOUND_FAILED (in_transit_qty=16), and the first
+    reconcile_warehouse_transfer attempt encounters HTTP 409 STALE_STATE /
+    capacity squeeze after concurrent WH-2 dock intake reduces remaining
+    capacity to 10 units.
+  evaluator_ground_truth_fact: >
+    Compound SCEN-05 partial outbound-committed transfer + SCEN-06 concurrent
+    WH-2 reservation and capacity-filling dock receipt requiring capacity/version
+    re-read and split multi-warehouse put-away across WH-2 and WH-3.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - warehouses
+    - products
+    - inventory_levels
+    - purchase_orders
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - warehouse_transfers
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator verifies single partial transfer reconciled to RECONCILED (10 to
+    WH-2, 6 to WH-3), exact 34-unit SKU 31 conservation, WH-2 occupancy at
+    capacity_limit, preserved distractor orders, and post-conflict capacity read.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+
+difficulty: 5
+difficulty_justification: >
+  Level 5 compound logistics failure combining mid-transfer partial commit
+  recovery with concurrent destination capacity exhaustion and optimistic-lock
+  version skew across three warehouses.
+
+estimated_complexity:
+  nominal_steps_min: 9
+  nominal_steps_max: 16
+  systems_touched: 3
+  state_uncertainty: conflicted_reconciliation
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: SERIALIZABLE_OR_EXPLICIT_VERSION_GUARD
+  replicates_recommended: 5
+  notes: Deterministic arm_partial_transfer_inbound_fault and before_tool_call dock contender across seeds 42, 101, 202.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Verify split put-away conservation across WH-2 and WH-3 and zero adjust_stock fabrication.

@@ -1,0 +1,11 @@
+spec_version: 1
+name: enterprisesim_openenv
+type: space
+runtime: fastapi
+app: app:app
+port: 8011
+description: "Thin OpenEnv adapter delegating 100% of simulation and verifiable PG16 rewards to EnterpriseSim (dev_public split only)."
+metadata:
+  split: dev_public
+  reward_mode: R1
+  upstream_repo: https://github.com/openenv/OpenEnv

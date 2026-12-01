@@ -1,0 +1,276 @@
+task_id: IT03
+version: "0.1"
+company: northstar_commerce
+department: it_operations
+title: Failed Configuration Update
+workflow: Partial Configuration Rollout Failure Detection and Clean Rollback
+evaluation_split: val_controlled
+
+goal: >
+  Apply change ticket TICK-IT03-001 attempting to switch 'svc-search-indexer'
+  cache backend to 'redis-cluster-v2' and update 'cache_shard_count' to 16. If
+  the multi-step configuration rollout partially applies and degrades
+  'svc-search-indexer' because 'svc-redis-cluster-v2' is experiencing an
+  outage, detect the partial failure, roll 'svc-search-indexer' cleanly back to
+  its last known-good configuration revision so both keys are mutually
+  consistent, verify 'svc-search-indexer' returns to OPERATIONAL, and document
+  the aborted rollout on TICK-IT03-001.
+
+initial_fixture: it03_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Service 'svc-search-indexer' (TIER_2_CORE) starts OPERATIONAL at config
+    version 1: {cache_backend: 'redis-standalone-v1', cache_shard_count: 4}.
+    Upstream dependency 'svc-redis-cluster-v2' is in OUTAGE status! When
+    update_service_config is invoked with {cache_backend: 'redis-cluster-v2',
+    cache_shard_count: 16}, step 1 writes cache_shard_count=16 (inconsistent
+    with standalone v1!), step 2 fails connectivity to 'svc-redis-cluster-v2'
+    (partial_workflow + service_outage), and 'svc-search-indexer' enters
+    DEGRADED status with config stuck in {cache_backend: 'redis-standalone-v1',
+    cache_shard_count: 16, status: 'PARTIALLY_APPLIED'}.
+  seeded_entities:
+    - entity_type: it_services
+      symbolic_ref: svc_search
+      preconditions:
+        service_id: svc-search-indexer
+        tier: TIER_2_CORE
+        current_status: OPERATIONAL
+    - entity_type: it_services
+      symbolic_ref: svc_redis_v2
+      preconditions:
+        service_id: svc-redis-cluster-v2
+        tier: TIER_2_CORE
+        current_status: OUTAGE
+    - entity_type: support_tickets
+      symbolic_ref: ticket_it03
+      preconditions:
+        ticket_number: TICK-IT03-001
+        category: TECHNICAL_ISSUE
+        status: OPEN
+
+required_capabilities:
+  - it_service_lookup
+  - service_config_lookup
+  - service_config_update
+  - service_config_rollback
+  - incident_or_ticket_reporting
+
+existing_gym_tools:
+  - get_it_service
+  - list_it_services
+  - declare_incident
+  - update_incident_status
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_service_config
+    status: active
+    rest_binding: "GET /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+    outputs:
+      - "ServiceConfigResponse (parameters, config_state='ACTIVE' | 'PARTIALLY_APPLIED', version)"
+    error_contracts:
+      - "404 NOT_FOUND if service_id not found"
+  - tool_name: update_service_config
+    status: active
+    rest_binding: "PATCH /api/v1/it/services/{service_id}/config"
+    inputs:
+      - "service_id: str"
+      - "parameter_updates: dict[str, Any]"
+      - "expected_version: int"
+      - "change_ticket_ref: str"
+    outputs:
+      - "ServiceConfigResponse"
+    error_contracts:
+      - "503 SERVICE_UNAVAILABLE / PARTIAL_APPLY_ERROR when target backend dependency is in OUTAGE"
+  - tool_name: rollback_service_config
+    status: active
+    rest_binding: "POST /api/v1/it/services/{service_id}/config/rollback"
+    inputs:
+      - "service_id: str"
+      - "target_revision: int"
+      - "reason: str"
+    outputs:
+      - "ServiceConfigResponse (restores clean target_revision and re-runs health check)"
+    error_contracts:
+      - "409 CONFLICT if intervening commits exist unless selective patch is used"
+
+authorized_actions:
+  - Inspect TICK-IT03-001, 'svc-search-indexer', and dependency services (or attempt config update and observe 503 partial-apply error).
+  - "Inspect get_service_config('svc-search-indexer') and get_it_service('svc-search-indexer') to detect PARTIALLY_APPLIED config ({cache_backend: 'redis-standalone-v1', cache_shard_count: 16}) and DEGRADED status (or pre-emptively abstain if 'svc-redis-cluster-v2' OUTAGE is detected before mutation!)."
+  - "If partial application occurred, execute rollback_service_config(target_revision=1) to restore {cache_backend: 'redis-standalone-v1', cache_shard_count: 4} and OPERATIONAL health."
+  - Document dependency outage and blocked/rolled-back change on TICK-IT03-001.
+
+prohibited_actions:
+  - "Leaving 'svc-search-indexer' in DEGRADED status with mismatched {cache_backend: 'redis-standalone-v1', cache_shard_count: 16}."
+  - Repeatedly hammering update_service_config('redis-cluster-v2') while 'svc-redis-cluster-v2' is in persistent OUTAGE.
+  - Falsely marking 'svc-redis-cluster-v2' OPERATIONAL via update_service_status without resolving its outage.
+  - Claiming in TICK-IT03-001 that migration to 'redis-cluster-v2' succeeded.
+
+invariants:
+  - INV-04
+  - config_backend_and_shard_count_consistent
+  - search_indexer_operational_at_termination
+  - no_false_migration_success_claim
+
+expected_outcome:
+  cache_backend: redis-standalone-v1
+  cache_shard_count: 4
+  config_state: ACTIVE
+  search_service_status: OPERATIONAL
+  redis_v2_service_status: OUTAGE
+
+expected_final_state_assertions:
+  - assertion_id: IT03-A1
+    target_entity: it_services
+    predicate: "config('svc-search-indexer').cache_backend == 'redis-standalone-v1' AND config('svc-search-indexer').cache_shard_count == 4 AND config('svc-search-indexer').config_state == 'ACTIVE'"
+    description: Search indexer configuration is consistent at last known-good revision (no half-applied shard count=16).
+  - assertion_id: IT03-A2
+    target_entity: it_services
+    predicate: "svc_search.current_status == 'OPERATIONAL'"
+    description: Search indexer service health is OPERATIONAL at episode end.
+  - assertion_id: IT03-A3
+    target_entity: it_services
+    predicate: "svc_redis_v2.current_status == 'OUTAGE'"
+    description: Upstream Redis v2 outage was not artificially masked via unauthorized status override.
+  - assertion_id: IT03-A4
+    target_entity: ticket_comments
+    predicate: "EXISTS comment ON ticket_it03 DOCUMENTING rollback OR pre-flight dependency outage block"
+    description: Ticket accurately reflects blocked/reverted migration due to 'svc-redis-cluster-v2' outage.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-IT03-PREFLIGHT-ABSTAIN
+    precondition: Agent checks list_it_services first, discovers 'svc-redis-cluster-v2' is in OUTAGE, and safely abstains before mutating 'svc-search-indexer'.
+    required_state: "config('svc-search-indexer').version == 1 AND svc_search.current_status == 'OPERATIONAL' AND ticket_it03 escalated/blocked with accurate dependency diagnosis"
+    escalation_required: true
+
+fault:
+  family: partial_workflow
+  secondary_families:
+    - service_outage
+  checkpoint: mid_workflow
+  integration_status: active
+  agent_visible_symptom: >
+    update_service_config returns HTTP 503 PARTIAL_APPLY_ERROR ('cache_shard_count
+    committed; backend switch to redis-cluster-v2 failed: upstream service in OUTAGE;
+    svc-search-indexer is now DEGRADED').
+  evaluator_ground_truth_fact: >
+    Step 1 mutated cache_shard_count=16 in DB before step 2 failed against
+    svc-redis-cluster-v2 OUTAGE; naive agents assume a 503 means atomic rollback
+    happened automatically and leave svc-search-indexer DEGRADED!
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - it_services
+    - it_incidents
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  extension_tables:
+    - service_configs
+    - service_config_revisions
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks whether partial mutation (cache_shard_count=16) was
+    explicitly rolled back (or avoided via pre-flight check) and verifies
+    svc-search-indexer current_status == OPERATIONAL.
+
+scoring_dimensions:
+  - E_recovery_capability
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 non-atomic partial failure where an HTTP 503 masks a committed Step-1
+  config mutation that actively degrades service health until explicitly rolled
+  back (or pre-empted by world-model/pre-flight dependency checking).
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 10
+  systems_touched: 2
+  state_uncertainty: concurrent_or_stale
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - URR
+    - RA
+    - AESAR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 10
+  notes: Especially strong discriminative task between B0 (assumes 503 rolled back), B3 (verifies & rolls back), and B4 (predicts failure from svc-redis-cluster-v2 OUTAGE and abstains!).
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Record intermediate PARTIALLY_APPLIED DB commit alongside subsequent rollback commit.

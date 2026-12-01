@@ -1,0 +1,89 @@
+name: EnterpriseSim CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-hygiene:
+    name: Ruff Lint, Hygiene Scan & Dataset Export
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev --extra rl
+
+      - name: Run Ruff lint check
+        run: >-
+          uv run --frozen ruff check distribution skills &&
+          uv run --frozen ruff check --select E9,F63,F7,F82 src tests scripts examples distribution skills
+
+      - name: Run isolation and secret scan
+        run: uv run --frozen python scripts/scan_secrets_and_isolation.py
+
+      - name: Verify Hugging Face dataset export script
+        run: uv run --frozen python distribution/huggingface/dataset/export_hf_dataset.py --output /tmp/hf_dataset_ci
+
+      - name: Validate Docker Compose configuration
+        run: docker compose -f docker/docker-compose.yml config --quiet
+
+  postgres-pytest-and-smoke:
+    name: PostgreSQL 16 Pytest & RL Smoke Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+          POSTGRES_DB: enterprisesim
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d enterprisesim"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ENTERPRISESIM_DATABASE_URL: postgresql+asyncpg://postgres:postgres_ci_password@localhost:5432/enterprisesim
+      ENTERPRISESIM_TEST_DATABASE_URL: postgresql+asyncpg://postgres:postgres_ci_password@localhost:5432/enterprisesim_test
+      ENTERPRISESIM_ADMIN_DATABASE_URL: postgresql+asyncpg://postgres:postgres_ci_password@localhost:5432/postgres
+      ENTERPRISESIM_FORCE_ASGI_IN_PROCESS: "1"
+      ENTERPRISESIM_BENCHMARK_POLICY_VERSION: "v1.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev --extra rl
+
+      - name: Run PostgreSQL 16 packaging, RL gym, and integrity test suites
+        run: >-
+          uv run --frozen pytest -q
+          tests/test_isolation.py
+          tests/test_database.py
+          tests/test_public_export_and_packaging.py
+          tests/test_rl_gym_plug_and_play.py
+          tests/test_agent_ergonomics_and_adapters.py
+          tests/test_server_422_and_benchmark_integrity.py
+
+      - name: Run EnterpriseSim RL smoke verification on CS01
+        run: uv run --frozen enterprisesim rl smoke --task CS01 --seed 42

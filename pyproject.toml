@@ -1,0 +1,118 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "enterprisesim"
+version = "1.0.0"
+description = "EnterpriseSim: A Programmable Virtual Enterprise Gym & 83-Task Benchmark for Autonomous AI Agents"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Dolly Sah" },
+    { name = "Tanmay Sah" },
+    { name = "Harshul Jain" },
+    { name = "Tanya Sah" },
+    { name = "Saroj Pradhan" },
+]
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.8.0",
+    "pydantic-settings>=2.4.0",
+    "asyncpg>=0.29.0",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "mcp>=1.3.0",
+    "fastmcp>=2.0.0",
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+    "pyyaml>=6.0.1",
+    "jsonschema>=4.21.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.6.0",
+]
+rl = [
+    "gymnasium>=1.0",
+    "pyarrow>=15.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/EnterpriseSim/enterprisesim"
+Repository = "https://github.com/EnterpriseSim/enterprisesim"
+Documentation = "https://github.com/EnterpriseSim/enterprisesim"
+
+[project.scripts]
+enterprisesim = "enterprisesim.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/enterprisesim"]
+
+# Bundle ONLY public dev_public task YAMLs & JSON schema into built wheels (NEVER benchmarks/protected/)
+[tool.hatch.build.targets.wheel.force-include]
+"benchmarks/dev_public" = "enterprisesim/_bundled_benchmarks/dev_public"
+"benchmarks/schemas" = "enterprisesim/_bundled_benchmarks/schemas"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "/benchmarks/protected",
+    "/research",
+]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests", "tests/e2e"]
+pythonpath = ["src", "."]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+asyncio_mode = "auto"
+asyncio_default_test_loop_scope = "function"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-v --strict-markers --tb=short -ra"
+markers = [
+    "tier1: Tier 1 Feature Coverage tests (isolated happy-path verification, >=5 per feature)",
+    "tier2: Tier 2 Boundary & Negative Robustness tests (edge cases, invalid inputs, error handling)",
+    "tier3: Tier 3 Cross-Feature & Pairwise Interaction tests (multi-system business workflows)",
+    "tier4: Tier 4 Real-World Application Scenarios (autonomous agent operational workloads)",
+    "template_reset: Tests requiring complete database drop and re-clone from template",
+    "slow: Tests requiring extended duration or simulated network latency (>2s)",
+    "destructive: Tests executing crash recovery, process kills, or severe failure injection",
+    "concurrency: Tests exercising race conditions, barrier synchronization, and locking",
+    "recovery: Tests validating explicit business recovery operations without compensation",
+    "flaky: Tests susceptible to timing jitter under high CPU load",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+    "ignore::UserWarning",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "C4",   # flake8-comprehensions
+    "UP",   # pyupgrade
+    "SIM",  # flake8-simplify
+]
+ignore = [
+    "E501", # line length handled by formatter
+    "B008", # function calls in argument defaults (FastAPI Depends)
+    "UP042", # inherit from (str, enum.Enum) for explicit SQLAlchemy SQLEnum compatibility
+]

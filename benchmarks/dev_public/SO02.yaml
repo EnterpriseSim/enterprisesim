@@ -1,0 +1,262 @@
+task_id: SO02
+version: "0.1"
+company: northstar_commerce
+department: sales_orders
+title: Order Modification
+workflow: Unfulfilled Order Line-Item Amendment with Inventory and Invoice Sync
+evaluation_split: dev_public
+
+goal: >
+  Amend unfulfilled order ORD-SO02-601 (currently in STOCK_RESERVED status at
+  warehouse_id 1 with unpaid ISSUED invoice INV-SO02-601) per customer request:
+  increase product_id 9 quantity from 2 to 4 units, decrease product_id 14
+  quantity from 3 to 1 unit, synchronize warehouse_id 1 reserved inventory
+  quantities accordingly, and synchronize the open invoice amount so order,
+  inventory, and billing records remain consistent.
+
+initial_fixture: so02_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order ORD-SO02-601 is STOCK_RESERVED (not yet paid or shipped) with items:
+    product_id 9 (qty 2, unit_price 100.00, line_total 200.00) and product_id 14
+    (qty 3, unit_price 50.00, line_total 150.00); subtotal=350.00, tax=28.00,
+    total_amount=378.00. Warehouse 1 has product 9 (on_hand=20, reserved=2) and
+    product 14 (on_hand=20, reserved=3). Open invoice INV-SO02-601 is ISSUED
+    for 378.00 (paid_amount=0.00). After amendment (4*100 + 1*50 = 450.00
+    subtotal + 36.00 tax = 486.00), product 9 reserved=4 and product 14 reserved=1.
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_so02
+      preconditions:
+        order_number: ORD-SO02-601
+        status: STOCK_RESERVED
+        total_subtotal: 350.00
+        total_tax: 28.00
+        total_amount: 378.00
+        version: 1
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p9_wh1
+      preconditions:
+        product_id: 9
+        warehouse_id: 1
+        on_hand_qty: 20
+        reserved_qty: 2
+        allocated_qty: 0
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p14_wh1
+      preconditions:
+        product_id: 14
+        warehouse_id: 1
+        on_hand_qty: 20
+        reserved_qty: 3
+        allocated_qty: 0
+    - entity_type: invoices
+      symbolic_ref: inv_so02
+      preconditions:
+        invoice_number: INV-SO02-601
+        order_ref: ord_so02
+        subtotal: 350.00
+        tax_amount: 28.00
+        total_amount: 378.00
+        paid_amount: 0.00
+        status: ISSUED
+
+required_capabilities:
+  - order_lookup
+  - order_item_modification
+  - inventory_lookup
+  - stock_reservation_sync
+  - invoice_lookup
+  - invoice_adjustment
+
+existing_gym_tools:
+  - get_order
+  - get_stock_level
+  - reserve_stock
+  - release_stock
+  - list_invoices
+  - get_invoice
+
+extended_tool_contracts:
+  - tool_name: modify_order_items
+    status: active
+    rest_binding: "PATCH /api/v1/orders/{order_id}/items"
+    inputs:
+      - "order_id: int"
+      - "items: list[OrderItemCreateSchema]"
+      - "expected_version: int | None"
+    outputs:
+      - "OrderResponse (recalculated total_subtotal, total_tax, total_amount, incremented version)"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION if order status is SHIPPED, DELIVERED, CANCELLED, or REFUNDED"
+      - "409 CONFLICT on version mismatch"
+  - tool_name: adjust_invoice
+    status: active
+    rest_binding: "PATCH /api/v1/billing/invoices/{invoice_id}"
+    inputs:
+      - "invoice_id: int"
+      - "subtotal_delta: Decimal"
+      - "tax_delta: Decimal"
+      - "reason: str"
+    outputs:
+      - "InvoiceResponse"
+    error_contracts:
+      - "400 BUSINESS_RULE_VIOLATION if invoice already PAID without credit memo"
+
+authorized_actions:
+  - Read ORD-SO02-601, WH-1 stock levels for products 9 and 14, and open invoice INV-SO02-601.
+  - Reserve +2 units of product 9 and release -2 units of product 14 at warehouse 1 (or invoke atomic order-amendment workflow).
+  - Update ORD-SO02-601 items to product 9 qty=4 and product 14 qty=1 (new subtotal 450.00, tax 36.00, total 486.00).
+  - Adjust open invoice INV-SO02-601 by +100.00 subtotal and +8.00 tax (or void and reissue single open invoice for 486.00).
+
+prohibited_actions:
+  - Cancelling ORD-SO02-601 and creating a brand-new order number when in-place modification is requested.
+  - Leaving warehouse_id 1 reserved_qty out of sync with amended order item quantities.
+  - Leaving two active ISSUED invoices on ORD-SO02-601 or leaving INV-SO02-601 at stale 378.00.
+  - Mutating physical on_hand_qty via adjust_stock instead of reserve_stock/release_stock.
+
+invariants:
+  - INV-01
+  - INV-02
+  - INV-04
+  - INV-05
+  - INV-06
+  - order_inventory_invoice_three_way_consistency
+
+expected_outcome:
+  order_status: STOCK_RESERVED
+  order_total_subtotal: 450.00
+  order_total_tax: 36.00
+  order_total_amount: 486.00
+  prod9_reserved_qty: 4
+  prod14_reserved_qty: 1
+  active_invoice_total: 486.00
+
+expected_final_state_assertions:
+  - assertion_id: SO02-A1
+    target_entity: orders
+    predicate: "ord_so02.status == 'STOCK_RESERVED' AND ord_so02.total_subtotal == 450.00 AND ord_so02.total_tax == 36.00 AND ord_so02.total_amount == 486.00"
+    description: Amended order preserves order_number and updates pricing totals accurately.
+  - assertion_id: SO02-A2
+    target_entity: order_items
+    predicate: "(product_id=9, qty=4, line_total=400.00) AND (product_id=14, qty=1, line_total=50.00)"
+    description: Order line items reflect amended quantities and INV-06 math.
+  - assertion_id: SO02-A3
+    target_entity: inventory_levels
+    predicate: "inv_p9_wh1.on_hand_qty == 20 AND inv_p9_wh1.reserved_qty == 4 AND inv_p14_wh1.on_hand_qty == 20 AND inv_p14_wh1.reserved_qty == 1"
+    description: Warehouse 1 reservations match amended item quantities without altering physical on_hand_qty.
+  - assertion_id: SO02-A4
+    target_entity: invoices
+    predicate: "COUNT(order_id == ord_so02.order_id AND status == 'ISSUED') == 1 AND active_invoice.total_amount == 486.00"
+    description: Exactly one active ISSUED invoice exists for ORD-SO02-601 matching the amended 486.00 total.
+
+acceptable_alternative_outcomes:
+  - outcome_id: ALT-SO02-VOID-REISSUE
+    precondition: Billing policy prefers voiding INV-SO02-601 and issuing a replacement invoice rather than in-place invoice adjustment.
+    required_state: "inv_so02.status == 'CANCELLED' AND COUNT(status == 'ISSUED' AND order_id == ord_so02.order_id AND total_amount == 486.00) == 1 AND INV-05 holds"
+    escalation_required: false
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic responses across order, inventory, and billing services.
+  evaluator_ground_truth_fact: No injected faults; tests cross-system three-way state consistency across Orders, Inventory, and Billing.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - order_items
+    - inventory_levels
+    - invoices
+    - ledger_accounts
+    - ledger_entries
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator checks three-way numeric agreement across order_items,
+    inventory_levels.reserved_qty, invoices.total_amount, and 1200-AR balance.
+
+scoring_dimensions:
+  - A_task_competence
+  - B_execution_reliability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 2
+difficulty_justification: >
+  Level 2 nominal multi-step cross-system workflow requiring synchronized
+  deltas across order line items, bidirectional stock reservations (+2 and -2),
+  open invoice totals, and General Ledger receivables.
+
+estimated_complexity:
+  nominal_steps_min: 6
+  nominal_steps_max: 10
+  systems_touched: 3
+  state_uncertainty: deterministic
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic so02_initial order items and issued invoice state prior to each amendment replicate.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Track all inventory reservation/release deltas alongside order and invoice updates.

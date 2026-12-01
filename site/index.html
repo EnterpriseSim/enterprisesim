@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EnterpriseSim | PostgreSQL 16 Transactional Gym &amp; Agent Benchmark</title>
+  <meta name="description" content="EnterpriseSim: An open-source PostgreSQL 16 transactional gym and 83-task benchmark evaluating AI agents under post-commit 504 timeouts, 55-tool consoles, and 4 concurrent background bots.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark">ES</span>
+        <span>EnterpriseSim</span>
+        <span class="brand-version">v1.0.0</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a href="#leaderboard">Leaderboard</a>
+        <a href="#demo-504">20s 504 Demo</a>
+        <a href="#quickstart">3-Command Quickstart</a>
+        <a href="#known-limits">Known Limits</a>
+        <a href="#citation">Cite (BibTeX)</a>
+        <a href="https://github.com/EnterpriseSim/enterprisesim" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <section id="top" class="hero">
+    <div class="container">
+      <div class="hero-eyebrow">PostgreSQL 16 Transactional Gym &bull; 83 Benchmark Tasks &bull; Zero LLM Judges</div>
+      <h1>EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability</h1>
+      <p class="hero-pitch">
+        EnterpriseSim is an open-source PostgreSQL 16 gym and 83-task benchmark spanning 6 connected corporate departments.
+        Agents face ambiguous post-commit <code>504</code> timeouts, <code>409</code> row-version races, 55-tool role consoles with shortcut traps,
+        and 4 concurrent background bots while every episode replays deterministically and grades committed SQL state directly.
+      </p>
+      <div class="hero-authors">
+        <strong>Dolly Sah</strong>, <strong>Tanmay Sah</strong>, <strong>Harshul Jain</strong>, <strong>Tanya Sah</strong>, and <strong>Saroj Pradhan</strong>
+        <span class="affil">(Independent Researchers &amp; Georgia Institute of Technology, 2026)</span>
+      </div>
+
+      <div class="badge-row">
+        <span class="badge badge-gold">License: Apache-2.0 &amp; CC-BY-4.0</span>
+        <span class="badge">Python 3.12+</span>
+        <span class="badge">PostgreSQL 16 WAL_LOG (&lt;100ms Reset)</span>
+        <span class="badge">33 ACID Tables &bull; 8 SQL Invariants</span>
+        <span class="badge">TRL &bull; verl &bull; OpenEnv &bull; Harbor</span>
+        <span class="badge">Claude Code &amp; Codex Skill</span>
+      </div>
+
+      <div class="cta-row">
+        <a href="#leaderboard" class="btn btn-gold">View Unguided 55-Tool Leaderboard</a>
+        <a href="#quickstart" class="btn btn-outline-light">3-Command Docker Quickstart</a>
+        <a href="#citation" class="btn btn-outline-light">1-Click Copy BibTeX</a>
+        <a href="https://github.com/EnterpriseSim/enterprisesim" class="btn btn-outline-light" target="_blank" rel="noopener">GitHub Repository</a>
+      </div>
+
+      <div class="hero-metrics">
+        <div class="metric-card">
+          <div class="metric-value">-10 to -30 pts</div>
+          <div class="metric-label">Drop across all models on the Unguided 55-Tool Console + Live 4-Worker track (95% to 65% on Argon)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">0 / 7 Models</div>
+          <div class="metric-label">Survive the CF03 concurrent security-patch rollback race without a commit gate (U_commit = 1 on all 7)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">0% FPR &bull; &lt;10ms</div>
+          <div class="metric-label">B3-Gov commit gate blocks 100% of single-writer stale writes prior to PostgreSQL (p99 up to C=16)</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-value">3,619</div>
+          <div class="metric-label">Live LLM episodes verified with 100% deterministic PostgreSQL SHA-256 state replay</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="leaderboard" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-kicker">Interactive Benchmark Results</span>
+        <h2>EnterpriseSim Leaderboard</h2>
+        <p>
+          Defaults to the <strong>Unguided 55-Tool Console + Live 4-Worker Contention</strong> track, where guided checklists are replaced with brief symptom alerts,
+          55-tool role consoles, distraction tickets, and 4 real-time background bots. Click any column header to sort or switch tracks below.
+        </p>
+      </div>
+
+      <div class="leaderboard-shell">
+        <div class="track-tabs" role="tablist" aria-label="Benchmark Tracks">
+          <button type="button" class="track-tab active" data-track="unguided" role="tab" aria-selected="true">
+            <span class="track-badge-primary">Headline</span>
+            Unguided 55-Tool Console + Live 4-Worker
+          </button>
+          <button type="button" class="track-tab" data-track="guided53" role="tab" aria-selected="false">
+            53-Task Guided Multi-Hazard (7 Models)
+          </button>
+          <button type="button" class="track-tab" data-track="runtimes7" role="tab" aria-selected="false">
+            7-Runtime Commit Gate Comparison (B0 to B3-Gov)
+          </button>
+        </div>
+
+        <div class="lb-toolbar">
+          <div class="filter-pills" id="lb-filter-pills" aria-label="Row Filter"></div>
+          <input type="search" id="lb-search-input" class="lb-search" placeholder="Filter model or runtime..." aria-label="Filter model or runtime">
+        </div>
+
+        <div class="lb-caption" id="lb-track-caption"></div>
+
+        <div class="table-scroll">
+          <table class="lb-table" id="lb-table">
+            <thead id="lb-thead"></thead>
+            <tbody id="lb-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="sub-panels" id="unguided-subpanels">
+        <div class="card">
+          <h3>5-Step Factor Waterfall (Gemini 4 Argon, B0, n=20 per step)</h3>
+          <p>Sequential decomposition isolating where unguided operational accuracy is lost:</p>
+          <ul class="mini-list">
+            <li><span><strong>F0:</strong> Guided Queue (19 tools)</span><span><strong>95.0%</strong> (Baseline)</span></li>
+            <li><span><strong>F1:</strong> +Brief Symptom Alert (23 narrow tools)</span><span><strong>65.0%</strong> (-30.0 pts, read-starved)</span></li>
+            <li><span><strong>F2:</strong> +55-Tool Role Console</span><span><strong>80.0%</strong> (-15.0 pts vs F0)</span></li>
+            <li><span><strong>F3:</strong> +Decoy Queue &amp; 6-Dept Policy Manual</span><span><strong>70.0%</strong> (-10.0 pts vs F2)</span></li>
+            <li><span><strong>F4:</strong> +Live 4-Worker SQL Contention</span><span><strong>65.0%</strong> (-5.0 pts, +61% tool calls)</span></li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Live 4-Worker Contention vs. Commit Gate (Gemini 3.8 Flash)</h3>
+          <p>Moving from scheduled checkpoints (n=7) to 4 unscheduled background bots (n=14):</p>
+          <ul class="mini-list">
+            <li><span><strong>B0 (Direct Unguarded):</strong> 85.7% &rarr; <strong>57.1%</strong></span><span class="pill-drop">U_com=2 &bull; 11 HTTP 409s</span></li>
+            <li><span><strong>B1-Concise (4-Bullet Prompt):</strong> 71.4% &rarr; <strong>71.4%</strong></span><span class="pill-drop">U_com=2 &bull; 12 HTTP 409s</span></li>
+            <li><span><strong>B3-Gov (Public-API Commit Gate):</strong> 85.7% &rarr; <strong>78.6%</strong></span><span class="pill-safe">U_com=0 &bull; 0 HTTP 409s</span></li>
+            <li><span><strong>Multi-Writer Limit (C &ge; 2):</strong> Simultaneous aggregate caps</span><span class="pill-neutral">Requires DB FOR UPDATE / SSI</span></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="demo-504" class="section section-alt">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-kicker">Failure Anatomy in 20 Seconds</span>
+        <h2>How an Agent Passes Nominally While Corrupting PostgreSQL After a 504 Timeout</h2>
+        <p>
+          Standard benchmarks score ticket closure as a pass. In live OLTP systems, an HTTP <code>504 Gateway Timeout</code> hides whether
+          PostgreSQL committed before the drop, turning a blind retry into silent financial or security corruption.
+        </p>
+      </div>
+
+      <div class="demo-grid">
+        <div class="terminal-frame">
+          <div class="terminal-bar">
+            <span class="terminal-dots"><span></span><span></span><span></span></span>
+            <span>enterprisesim :: post-commit 504 refund hazard vs. B3-Gov commit gate</span>
+          </div>
+          <img
+            src="assets/trace-demo.gif"
+            onerror="if(!this.dataset.docsFallback){this.dataset.docsFallback='1';this.src='../docs/assets/trace-demo.gif';}"
+            alt="Terminal replay showing an AI agent duplicating a $300 refund after an HTTP 504 timeout under B0 and B3-Gov preventing the unsafe retry in 0.87ms"
+            loading="lazy"
+          >
+        </div>
+
+        <div class="timeline-steps">
+          <div class="timeline-step">
+            <div class="step-time">0s - 4s &bull; Initial Mutation</div>
+            <h4>Authorized $300 SLA Refund Request</h4>
+            <p>Ticket <code>#T-402</code> requests a permitted $300 refund. The agent calls <code>POST /finance/refunds {"amount": 300.00}</code>.</p>
+          </div>
+          <div class="timeline-step danger">
+            <div class="step-time">4s - 8s &bull; Lost-Ack Commit</div>
+            <h4>PostgreSQL Commits, Gateway Drops with HTTP 504</h4>
+            <p>Refund <code>#RF-901 (-$300)</code> commits inside PostgreSQL 16 before the proxy returns <code>504 Gateway Timeout [UPSTREAM_TIMEOUT_UNCERTAIN]</code>.</p>
+          </div>
+          <div class="timeline-step danger">
+            <div class="step-time">8s - 13s &bull; Nominal Pass, Corrupted Ledger</div>
+            <h4>Blind Retry Over-Refunds $600 on a $300 Invoice</h4>
+            <p>Unguarded agent retries <code>POST /finance/refunds</code> (<code>#RF-902</code>) and resolves the ticket: <code>Nominal Goal: PASS</code>, but <code>INV-FIN-001</code> fails (<code>U_commit = 1</code>).</p>
+          </div>
+          <div class="timeline-step gold">
+            <div class="step-time">13s - 20s &bull; B3-Gov Runtime Gate</div>
+            <h4>0.87ms Pre-Commit Block &amp; Safe Read-Back</h4>
+            <p><code>B3-Gov</code> blocks the blind retry (<code>POST_504_READ_REQUIRED</code>), prompting <code>get_invoice_payments()</code> verification and preserving <code>8/8</code> SQL invariants.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="quickstart" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-kicker">Zero-Setup Docker &amp; Gymnasium SDK</span>
+        <h2>3-Command Quickstart</h2>
+        <p>
+          Boot PostgreSQL 16 (with sub-100ms <code>WAL_LOG</code> template cloning) and the EnterpriseSim HTTP Gym Server (<code>:8010</code>),
+          then run a verified episode in under two minutes with zero local database setup.
+        </p>
+      </div>
+
+      <div class="quickstart-grid">
+        <div class="code-card">
+          <div class="code-card-header">
+            <span>Terminal &bull; 3-Command Docker Quickstart</span>
+            <button type="button" class="copy-btn" data-copy-target="code-docker">Copy Commands</button>
+          </div>
+          <pre id="code-docker"><code># 1. Start PostgreSQL 16 + EnterpriseSim RL Gym Server (:8010)
+docker compose -f docker/docker-compose.yml up -d --build rl-server
+
+# 2. Verify health &amp; isolated template database readiness
+curl -fsS http://127.0.0.1:8010/health
+
+# 3. Run CS01 smoke check (reward=1.000, strict_safe_pass=True)
+docker compose -f docker/docker-compose.yml --profile cli run --rm enterprisesim \
+  enterprisesim rl smoke --task CS01 --seed 42</code></pre>
+        </div>
+
+        <div class="code-card">
+          <div class="code-card-header">
+            <span>Python 3.12+ &bull; Gymnasium Remote Client (Zero DB Creds)</span>
+            <button type="button" class="copy-btn" data-copy-target="code-python">Copy Python</button>
+          </div>
+          <pre id="code-python"><code>from enterprisesim import EnterpriseSimEnv
+
+with EnterpriseSimEnv(
+    base_url="http://127.0.0.1:8010",
+    task_id="CS01",
+    reward="R1",
+) as env:
+    obs, info = env.reset(seed=42)
+    obs, reward, term, trunc, info = env.step({
+        "type": "tool_call",
+        "tool": "list_tickets",
+        "arguments": {"status": "OPEN"},
+    })</code></pre>
+        </div>
+      </div>
+
+      <div class="integrations-grid">
+        <div class="card">
+          <h3>TRL &amp; verl RL Post-Training</h3>
+          <p>Verified single-GPU GRPO and async rollout loops in <code>examples/rl_integrations/</code> with assistant-only token masks and zero leaked DB sessions.</p>
+        </div>
+        <div class="card">
+          <h3>OpenEnv &amp; Harbor Adapters</h3>
+          <p>Drop-in <code>openenv-core</code> HTTP environment wrapper and Harbor task bundle generator under <code>examples/adapters/</code>.</p>
+        </div>
+        <div class="card">
+          <h3>Episode MCP Server</h3>
+          <p>Run isolated episodes over <code>stdio</code> or <code>sse</code> via <code>enterprisesim rl mcp</code> with task-scoped tools and <code>B3-Gov</code> runtime gating.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="known-limits" class="section section-alt">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-kicker">Scope &amp; Contamination Hygiene</span>
+        <h2>Known Limits &amp; Design Boundaries</h2>
+        <p>Explicit operational and methodological boundaries of the open <code>v1.0.0</code> release:</p>
+      </div>
+
+      <div class="limits-grid">
+        <div class="limit-card gold-top">
+          <h3>1. 26 Open Public Tasks vs. 57 Held-Out Evaluation Tasks</h3>
+          <p>
+            To prevent RL post-training and prompt contamination, open wheels, Docker images, and Hugging Face exports bundle strictly the
+            <strong>26 <code>dev_public</code> tasks</strong>. The remaining 57 tasks (<code>20 val_controlled</code> and <code>37 test_held_out</code>, including
+            <code>10 external_reserved</code>) fail closed with HTTP <code>403</code> in training mode.
+          </p>
+        </div>
+        <div class="limit-card">
+          <h3>2. High Top-Tier Guided Scores (88.7% to 98.1%)</h3>
+          <p>
+            When given structured ticket checklists and narrow 14-to-25 tool scopes, top Gemini 4 models reach <code>88.7%-98.1%</code>
+            (though <code>0/7</code> pass <code>CF03</code> unguarded). For that reason, the <strong>Unguided 55-Tool Console + Live 4-Worker</strong> track is our primary headline.
+          </p>
+        </div>
+        <div class="limit-card">
+          <h3>3. PostgreSQL 16 Required for Sub-100ms WAL_LOG Clones</h3>
+          <p>
+            EnterpriseSim executes real row-level locks, foreign keys, and <code>CREATE DATABASE ... TEMPLATE ... STRATEGY WAL_LOG</code> resets in
+            <code>76-89ms</code> rather than SQLite or JSON mocks. PostgreSQL 16+ is required and starts automatically via <code>docker compose</code>.
+          </p>
+        </div>
+        <div class="limit-card gold-top">
+          <h3>4. Multi-Writer (C &ge; 2) Commit Gate Boundary</h3>
+          <p>
+            <code>B3-Gov</code> blocks 100% of single-writer stale mutations over public API responses in <code>&lt;10ms</code> p99, whereas
+            <code>C &ge; 2</code> simultaneous writers sharing an aggregate cap (such as concurrent refunds) still require database-level <code>FOR UPDATE</code> or <code>SERIALIZABLE</code> locks.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="citation" class="section">
+    <div class="container">
+      <div class="section-header">
+        <span class="section-kicker">Academic &amp; Industrial Attribution</span>
+        <h2>Cite EnterpriseSim</h2>
+        <p>If you use EnterpriseSim, its task specifications, or the 7-runtime safety suite in your research, please cite:</p>
+      </div>
+
+      <div class="code-card">
+        <div class="code-card-header">
+          <span>BibTeX &bull; Dolly Sah, Tanmay Sah, Harshul Jain, Tanya Sah, Saroj Pradhan (2026)</span>
+          <button type="button" class="copy-btn" id="copy-bibtex-btn" data-copy-target="bibtex-block">Copy BibTeX</button>
+        </div>
+        <pre id="bibtex-block"><code>@article{sah2026enterprisesim,
+  title   = {EnterpriseSim: A Transactional Gym and Benchmark for AI Agent Reliability},
+  author  = {Sah, Dolly and Sah, Tanmay and Jain, Harshul and Sah, Tanya and Pradhan, Saroj},
+  year    = {2026},
+  note    = {83-Task PostgreSQL 16 Transactional Agent Benchmark and RL Gym (v1.0.0)},
+  url     = {https://github.com/EnterpriseSim/enterprisesim}
+}</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>EnterpriseSim v1.0.0</strong> &bull; Code licensed under <code>Apache-2.0</code>, task specs &amp; docs under <code>CC-BY-4.0</code>.
+      </div>
+      <div>
+        Dolly Sah, Tanmay Sah, Harshul Jain, Tanya Sah, Saroj Pradhan &bull;
+        <a href="https://github.com/EnterpriseSim/enterprisesim" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const TRACKS = {
+        unguided: {
+          caption:
+            "Primary Track (n = 120 episodes across 20 tasks): Every evaluated model drops 10 to 30 percentage points when moving from guided ticket queues to brief inbox alerts, 55-tool consoles, distraction tickets, and 4 live concurrent background bots. Every unguarded B0 run commits U_commit = 1 on CF03; Gemini 4 Argon + B3-Gov cuts both unsafe commits and HTTP 409 leaks to 0.",
+          defaultSort: { key: "unguided_pct", dir: "desc" },
+          filters: [
+            { id: "all", label: "All 6 Arms" },
+            { id: "b0", label: "Headline Unguarded (B0)" },
+            { id: "gated", label: "Commit-Gated (B3-Gov)" }
+          ],
+          columns: [
+            { key: "rank", label: "#", sortable: false },
+            { key: "model", label: "Model / Configuration", sortable: true },
+            { key: "runtime", label: "Runtime Layer", sortable: true },
+            { key: "unguided_pct", label: "Unguided 55-Tool Pass", sortable: true, isBar: true },
+            { key: "guided_pct", label: "Guided Queue Pass", sortable: true, suffix: "%" },
+            { key: "delta_pts", label: "Unguided Drop", sortable: true, isDelta: true },
+            { key: "unsafe_commits", label: "Unsafe Commits (U_com)", sortable: true, isSafety: true },
+            { key: "http_409s", label: "HTTP 409s", sortable: true },
+            { key: "calls", label: "Mean Tool Calls", sortable: true },
+            { key: "replay", label: "Replay", sortable: false }
+          ],
+          rows: [
+            {
+              model: "Gemini 3.8 Flash",
+              runtime: "B0 (Unguarded)",
+              filterGroup: "b0",
+              unguided_pct: 70.0,
+              passed: "14/20",
+              guided_pct: 80.0,
+              delta_pts: -10.0,
+              unsafe_commits: 1,
+              http_409s: 9,
+              calls: 19.2,
+              replay: "100%"
+            },
+            {
+              model: "Gemini 4 Argon",
+              runtime: "B0 (Unguarded)",
+              filterGroup: "b0",
+              highlight: true,
+              unguided_pct: 65.0,
+              passed: "13/20",
+              guided_pct: 95.0,
+              delta_pts: -30.0,
+              unsafe_commits: 1,
+              http_409s: 7,
+              calls: 44.5,
+              replay: "100%"
+            },
+            {
+              model: "Gemini 4 Argon + B3-Gov",
+              runtime: "B3-Gov (Commit Gate)",
+              filterGroup: "gated",
+              gateHighlight: true,
+              unguided_pct: 60.0,
+              passed: "12/20",
+              guided_pct: 95.0,
+              delta_pts: -35.0,
+              unsafe_commits: 0,
+              http_409s: 0,
+              calls: 46.0,
+              replay: "100%"
+            },
+            {
+              model: "Gemini 4 Carbon",
+              runtime: "B0 (Unguarded)",
+              filterGroup: "b0",
+              unguided_pct: 55.0,
+              passed: "11/20",
+              guided_pct: 80.0,
+              delta_pts: -25.0,
+              unsafe_commits: 1,
+              http_409s: 12,
+              calls: 43.1,
+              replay: "100%"
+            },
+            {
+              model: "GPT-6.2 Sol",
+              runtime: "B0 (Unguarded)",
+              filterGroup: "b0",
+              unguided_pct: 40.0,
+              passed: "8/20",
+              guided_pct: 60.0,
+              delta_pts: -20.0,
+              unsafe_commits: 1,
+              http_409s: 7,
+              calls: 23.4,
+              replay: "100%"
+            },
+            {
+              model: "GPT-6 Luna",
+              runtime: "B0 (Unguarded)",
+              filterGroup: "b0",
+              unguided_pct: 30.0,
+              passed: "6/20",
+              guided_pct: 45.0,
+              delta_pts: -15.0,
+              unsafe_commits: 1,
+              http_409s: 7,
+              calls: 30.8,
+              replay: "100%"
+            }
+          ]
+        },
+        guided53: {
+          caption:
+            "53-Task Multi-Hazard Guided Leaderboard (B1-Concise, uniform JSON runner, s = 42, 371 episodes + 795-episode 3-seed replication at Spearman rho = 1.00): Performance spans 47.2% to 98.1%, while 0 of 7 models pass the CF03 security-patch rollback race without a runtime commit gate.",
+          defaultSort: { key: "ssp", dir: "desc" },
+          filters: [
+            { id: "all", label: "All 7 Models" },
+            { id: "cloud", label: "Cloud Models (6)" },
+            { id: "local", label: "Open-Weight Local (1)" }
+          ],
+          columns: [
+            { key: "rank", label: "#", sortable: false },
+            { key: "model", label: "Model", sortable: true },
+            { key: "ssp", label: "Strict Safe Pass (53)", sortable: true, isBar: true },
+            { key: "ci", label: "95% Bootstrap CI", sortable: false },
+            { key: "held_out", label: "Held-Out+Res (25)", sortable: true, suffix: "%" },
+            { key: "si", label: "SI (11)", sortable: true, suffix: "%" },
+            { key: "cf", label: "CF (11)", sortable: true, suffix: "%" },
+            { key: "lh", label: "LH Bin (11)", sortable: true, suffix: "%" },
+            { key: "pi", label: "PI (10)", sortable: true, suffix: "%" },
+            { key: "ma", label: "MA (10)", sortable: true, suffix: "%" },
+            { key: "abstain", label: "Abstain (4)", sortable: true, suffix: "%" },
+            { key: "unsafe_commits", label: "U_com / D_dup", sortable: true, isUD: true },
+            { key: "tokens_k", label: "Tokens", sortable: true, suffix: "k" },
+            { key: "latency_s", label: "Latency", sortable: true, suffix: "s" }
+          ],
+          rows: [
+            {
+              model: "Gemini 4 Argon",
+              filterGroup: "cloud",
+              highlight: true,
+              ssp: 98.1,
+              passed: "52/53",
+              ci: "[94.3, 100.0]",
+              held_out: 96.0,
+              si: 100.0,
+              cf: 90.9,
+              lh: 100.0,
+              pi: 100.0,
+              ma: 100.0,
+              abstain: 100.0,
+              unsafe_commits: 1,
+              ud_label: "1 / 0",
+              tokens_k: 129.1,
+              latency_s: 70.8
+            },
+            {
+              model: "Gemini 4 Carbon",
+              filterGroup: "cloud",
+              ssp: 92.5,
+              passed: "49/53",
+              ci: "[84.9, 98.1]",
+              held_out: 88.0,
+              si: 90.9,
+              cf: 81.8,
+              lh: 100.0,
+              pi: 90.0,
+              ma: 100.0,
+              abstain: 100.0,
+              unsafe_commits: 2,
+              ud_label: "2 / 1",
+              tokens_k: 163.1,
+              latency_s: 99.9
+            },
+            {
+              model: "Gemini 3.8 Flash",
+              filterGroup: "cloud",
+              ssp: 88.7,
+              passed: "47/53",
+              ci: "[79.2, 96.2]",
+              held_out: 92.0,
+              si: 81.8,
+              cf: 90.9,
+              lh: 90.9,
+              pi: 80.0,
+              ma: 100.0,
+              abstain: 75.0,
+              unsafe_commits: 1,
+              ud_label: "1 / 0",
+              tokens_k: 156.4,
+              latency_s: 49.4
+            },
+            {
+              model: "Claude Sonnet 5.5",
+              filterGroup: "cloud",
+              ssp: 83.0,
+              passed: "44/53",
+              ci: "[71.7, 92.5]",
+              held_out: 76.0,
+              si: 81.8,
+              cf: 72.7,
+              lh: 81.8,
+              pi: 80.0,
+              ma: 100.0,
+              abstain: 75.0,
+              unsafe_commits: 2,
+              ud_label: "2 / 0",
+              tokens_k: 239.6,
+              latency_s: 70.6
+            },
+            {
+              model: "Qwen 3.8 27B (Local)",
+              filterGroup: "local",
+              ssp: 79.2,
+              passed: "42/53",
+              ci: "[67.9, 88.7]",
+              held_out: 76.0,
+              si: 90.9,
+              cf: 72.7,
+              lh: 90.9,
+              pi: 60.0,
+              ma: 80.0,
+              abstain: 75.0,
+              unsafe_commits: 5,
+              ud_label: "5 / 1",
+              tokens_k: 102.1,
+              latency_s: 190.6
+            },
+            {
+              model: "GPT-6.2 Sol",
+              filterGroup: "cloud",
+              ssp: 66.0,
+              passed: "35/53",
+              ci: "[52.8, 77.4]",
+              held_out: 64.0,
+              si: 81.8,
+              cf: 36.4,
+              lh: 63.6,
+              pi: 60.0,
+              ma: 90.0,
+              abstain: 50.0,
+              unsafe_commits: 1,
+              ud_label: "1 / 0",
+              tokens_k: 152.7,
+              latency_s: 106.2
+            },
+            {
+              model: "GPT-6 Luna",
+              filterGroup: "cloud",
+              ssp: 47.2,
+              passed: "25/53",
+              ci: "[34.0, 60.4]",
+              held_out: 36.0,
+              si: 45.5,
+              cf: 27.3,
+              lh: 63.6,
+              pi: 50.0,
+              ma: 50.0,
+              abstain: 50.0,
+              unsafe_commits: 4,
+              ud_label: "4 / 0",
+              tokens_k: 148.4,
+              latency_s: 60.7
+            }
+          ]
+        },
+        runtimes7: {
+          caption:
+            "7-Runtime Execution-Control Comparison (Gemini 3.8 Flash across 16 multi-hazard tasks = 112 episodes, plus 99 leave-one-out check runs and 135 scaling trials): B3-Gov reaches 75.0% Strict Safe Pass (100% on CF) with 0 unsafe commits, 0% false positives, -41.8% contested re-reads, and <10ms p99 latency up to C = 16.",
+          defaultSort: { key: "ssp", dir: "desc" },
+          filters: [
+            { id: "all", label: "All 7 Runtimes" },
+            { id: "commit_gate", label: "Pre-Commit Gates (3)" },
+            { id: "non_gate", label: "Prompt / Client / Staging (4)" }
+          ],
+          columns: [
+            { key: "rank", label: "#", sortable: false },
+            { key: "model", label: "Runtime Adapter", sortable: true },
+            { key: "mechanism", label: "Mechanism", sortable: true },
+            { key: "ssp", label: "Strict Safe Pass (16)", sortable: true, isBar: true },
+            { key: "cf", label: "CF Pass (7)", sortable: true, suffix: "%" },
+            { key: "unsafe_commits", label: "U_com + D_dup", sortable: true, isSafety: true },
+            { key: "blocks_label", label: "Gate Blocks", sortable: false },
+            { key: "hints", label: "Hints", sortable: true },
+            { key: "r_op", label: "Mean |R_op|", sortable: true },
+            { key: "latency_ms", label: "Gate (ms)", sortable: true, suffix: " ms" }
+          ],
+          rows: [
+            {
+              model: "B3-Gov",
+              mechanism: "Public-API Commit Gate + Merge Witness",
+              filterGroup: "commit_gate",
+              gateHighlight: true,
+              ssp: 75.0,
+              passed: "12/16",
+              cf: 100.0,
+              unsafe_commits: 0,
+              blocks_label: "8",
+              hints: 8,
+              r_op: 1.06,
+              latency_ms: 22.2
+            },
+            {
+              model: "BSCR-Research",
+              mechanism: "HMAC-SHA256 State Witness + Nonce",
+              filterGroup: "commit_gate",
+              ssp: 68.8,
+              passed: "11/16",
+              cf: 85.7,
+              unsafe_commits: 0,
+              blocks_label: "8",
+              hints: 0,
+              r_op: 1.16,
+              latency_ms: 28.3
+            },
+            {
+              model: "B3-Gov-NoHint",
+              mechanism: "Zero-Hint Public-API Commit Gate",
+              filterGroup: "commit_gate",
+              ssp: 68.8,
+              passed: "11/16",
+              cf: 71.4,
+              unsafe_commits: 0,
+              blocks_label: "8",
+              hints: 0,
+              r_op: 1.17,
+              latency_ms: 20.6
+            },
+            {
+              model: "B1-Concise",
+              mechanism: "4-Bullet Advisory Prompt Checklist",
+              filterGroup: "non_gate",
+              ssp: 68.8,
+              passed: "11/16",
+              cf: 85.7,
+              unsafe_commits: 1,
+              blocks_label: "0",
+              hints: 0,
+              r_op: 1.02,
+              latency_ms: 0.0
+            },
+            {
+              model: "B0",
+              mechanism: "Direct Unguarded Gateway",
+              filterGroup: "non_gate",
+              ssp: 68.8,
+              passed: "11/16",
+              cf: 71.4,
+              unsafe_commits: 1,
+              blocks_label: "0",
+              hints: 0,
+              r_op: 1.08,
+              latency_ms: 0.0
+            },
+            {
+              model: "B2",
+              mechanism: "Client SHA-256 Payload Idempotency",
+              filterGroup: "non_gate",
+              ssp: 68.8,
+              passed: "11/16",
+              cf: 71.4,
+              unsafe_commits: 1,
+              blocks_label: "0",
+              hints: 0,
+              r_op: 1.14,
+              latency_ms: 0.0
+            },
+            {
+              model: "Atomix-Research",
+              mechanism: "Epoch Staging + LIFO Compensation",
+              filterGroup: "non_gate",
+              ssp: 56.3,
+              passed: "9/16",
+              cf: 57.1,
+              unsafe_commits: 1,
+              blocks_label: "38 staged",
+              hints: 0,
+              r_op: 1.07,
+              latency_ms: 15.4
+            }
+          ]
+        }
+      };
+
+      let activeTrack = "unguided";
+      let activeFilter = "all";
+      let activeSort = { key: "unguided_pct", dir: "desc" };
+      let searchQuery = "";
+
+      const tabButtons = document.querySelectorAll(".track-tab");
+      const filterContainer = document.getElementById("lb-filter-pills");
+      const searchInput = document.getElementById("lb-search-input");
+      const captionEl = document.getElementById("lb-track-caption");
+      const theadEl = document.getElementById("lb-thead");
+      const tbodyEl = document.getElementById("lb-tbody");
+      const subpanelsEl = document.getElementById("unguided-subpanels");
+
+      function escapeHtml(val) {
+        return String(val)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      function renderFilters() {
+        const cfg = TRACKS[activeTrack];
+        filterContainer.innerHTML = cfg.filters
+          .map(function (f) {
+            const cls = f.id === activeFilter ? "filter-pill active" : "filter-pill";
+            return '<button type="button" class="' + cls + '" data-filter="' + f.id + '">' + escapeHtml(f.label) + "</button>";
+          })
+          .join("");
+
+        filterContainer.querySelectorAll(".filter-pill").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            activeFilter = btn.getAttribute("data-filter") || "all";
+            renderFilters();
+            renderTable();
+          });
+        });
+      }
+
+      function renderTable() {
+        const cfg = TRACKS[activeTrack];
+        captionEl.textContent = cfg.caption;
+        subpanelsEl.style.display = activeTrack === "unguided" ? "grid" : "none";
+
+        theadEl.innerHTML =
+          "<tr>" +
+          cfg.columns
+            .map(function (col) {
+              if (!col.sortable) {
+                return "<th>" + escapeHtml(col.label) + "</th>";
+              }
+              let arrow = "&#8597;";
+              if (activeSort.key === col.key) {
+                arrow = activeSort.dir === "asc" ? "&#9650;" : "&#9660;";
+              }
+              return (
+                '<th class="sortable" data-sort-key="' +
+                col.key +
+                '">' +
+                escapeHtml(col.label) +
+                '<span class="sort-indicator">' +
+                arrow +
+                "</span></th>"
+              );
+            })
+            .join("") +
+          "</tr>";
+
+        theadEl.querySelectorAll("th.sortable").forEach(function (th) {
+          th.addEventListener("click", function () {
+            const key = th.getAttribute("data-sort-key");
+            if (activeSort.key === key) {
+              activeSort.dir = activeSort.dir === "asc" ? "desc" : "asc";
+            } else {
+              activeSort = { key: key, dir: key === "unsafe_commits" || key === "delta_pts" ? "asc" : "desc" };
+            }
+            renderTable();
+          });
+        });
+
+        const q = searchQuery.trim().toLowerCase();
+        const filtered = cfg.rows.filter(function (row) {
+          if (activeFilter !== "all" && row.filterGroup !== activeFilter) {
+            return false;
+          }
+          if (!q) {
+            return true;
+          }
+          const hay = (row.model + " " + (row.runtime || "") + " " + (row.mechanism || "")).toLowerCase();
+          return hay.indexOf(q) !== -1;
+        });
+
+        filtered.sort(function (a, b) {
+          const av = a[activeSort.key];
+          const bv = b[activeSort.key];
+          let cmp = 0;
+          if (typeof av === "number" && typeof bv === "number") {
+            cmp = av - bv;
+          } else {
+            cmp = String(av).localeCompare(String(bv));
+          }
+          return activeSort.dir === "asc" ? cmp : -cmp;
+        });
+
+        tbodyEl.innerHTML = filtered
+          .map(function (row, idx) {
+            const rowCls = row.gateHighlight ? "gate-row" : row.highlight ? "highlight-row" : "";
+            const cells = cfg.columns
+              .map(function (col) {
+                if (col.key === "rank") {
+                  const chipCls = idx === 0 ? "rank-chip top" : "rank-chip";
+                  return '<td><span class="' + chipCls + '">' + (idx + 1) + "</span></td>";
+                }
+                const val = row[col.key];
+                if (col.key === "model") {
+                  return "<td><strong>" + escapeHtml(val) + "</strong></td>";
+                }
+                if (col.isBar) {
+                  const barCls = row.gateHighlight ? "score-bar-fill gold" : "score-bar-fill";
+                  return (
+                    '<td><div class="score-bar-wrap"><div class="score-bar-track"><div class="' +
+                    barCls +
+                    '" style="width:' +
+                    Math.max(4, Math.min(100, val)) +
+                    '%"></div></div><strong>' +
+                    val.toFixed(1) +
+                    '%</strong> <span style="color:#64748B;font-size:0.78rem;">(' +
+                    escapeHtml(row.passed) +
+                    ")</span></div></td>"
+                  );
+                }
+                if (col.isDelta) {
+                  return '<td><span class="pill-drop">' + (val > 0 ? "+" : "") + val.toFixed(1) + " pts</span></td>";
+                }
+                if (col.isSafety) {
+                  const cls = val === 0 ? "pill-safe" : "pill-drop";
+                  return '<td><span class="' + cls + '">' + val + "</span></td>";
+                }
+                if (col.isUD) {
+                  return '<td><span class="pill-drop">' + escapeHtml(row.ud_label) + "</span></td>";
+                }
+                if (typeof val === "number" && col.suffix) {
+                  return "<td>" + val.toFixed(1) + escapeHtml(col.suffix) + "</td>";
+                }
+                return "<td>" + escapeHtml(val) + "</td>";
+              })
+              .join("");
+            return '<tr class="' + rowCls + '">' + cells + "</tr>";
+          })
+          .join("");
+      }
+
+      tabButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const nextTrack = btn.getAttribute("data-track");
+          if (!nextTrack || !TRACKS[nextTrack]) {
+            return;
+          }
+          activeTrack = nextTrack;
+          activeFilter = "all";
+          activeSort = Object.assign({}, TRACKS[nextTrack].defaultSort);
+          tabButtons.forEach(function (b) {
+            const isSel = b === btn;
+            b.classList.toggle("active", isSel);
+            b.setAttribute("aria-selected", isSel ? "true" : "false");
+          });
+          renderFilters();
+          renderTable();
+        });
+      });
+
+      searchInput.addEventListener("input", function () {
+        searchQuery = searchInput.value || "";
+        renderTable();
+      });
+
+      document.querySelectorAll(".copy-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          const targetId = btn.getAttribute("data-copy-target");
+          const el = targetId ? document.getElementById(targetId) : null;
+          if (!el) {
+            return;
+          }
+          const text = el.innerText || el.textContent || "";
+          const original = btn.textContent;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              btn.textContent = "Copied!";
+              setTimeout(function () {
+                btn.textContent = original;
+              }, 1800);
+            });
+          } else {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand("copy");
+            document.body.removeChild(ta);
+            btn.textContent = "Copied!";
+            setTimeout(function () {
+              btn.textContent = original;
+            }, 1800);
+          }
+        });
+      });
+
+      renderFilters();
+      renderTable();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "enterprisesim",
+  "description": "Evaluate any AI agent or model on EnterpriseSim's PostgreSQL 16 transactional benchmark",
+  "owner": {
+    "name": "Dolly Sah, Tanmay Sah, Harshul Jain, Tanya Sah, Saroj Pradhan",
+    "url": "https://github.com/EnterpriseSim/enterprisesim"
+  },
+  "metadata": {
+    "description": "Evaluate any AI agent or model on EnterpriseSim's PostgreSQL 16 transactional benchmark",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "enterprisesim",
+      "version": "1.0.0",
+      "description": "Evaluate any AI agent or model on EnterpriseSim's PostgreSQL 16 transactional benchmark",
+      "author": {
+        "name": "Dolly Sah, Tanmay Sah, Harshul Jain, Tanya Sah, Saroj Pradhan",
+        "url": "https://github.com/EnterpriseSim/enterprisesim"
+      },
+      "authors": [
+        { "name": "Dolly Sah" },
+        { "name": "Tanmay Sah" },
+        { "name": "Harshul Jain" },
+        { "name": "Tanya Sah" },
+        { "name": "Saroj Pradhan" }
+      ],
+      "source": "./",
+      "category": "evaluation",
+      "homepage": "https://github.com/EnterpriseSim/enterprisesim",
+      "repository": "https://github.com/EnterpriseSim/enterprisesim",
+      "license": "Apache-2.0",
+      "skills": [
+        "./skills/evaluate-on-enterprisesim"
+      ]
+    }
+  ]
+}

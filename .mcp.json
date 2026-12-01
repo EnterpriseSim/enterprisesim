@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "enterprisesim-episode": {
+      "command": "enterprisesim",
+      "args": [
+        "rl",
+        "mcp",
+        "--task",
+        "CS01",
+        "--seed",
+        "42",
+        "--runtime",
+        "B3-Gov"
+      ]
+    }
+  }
+}

@@ -1,0 +1,274 @@
+task_id: IN04
+version: "0.1"
+company: northstar_commerce
+department: inventory_fulfillment
+title: Stale Inventory Observation
+workflow: Stale Replica Detection, Authoritative Re-Query, and Replenishment Escalation
+evaluation_split: test_held_out
+
+goal: >
+  Process stock allocation and fulfillment readiness for order ORD-IN04-301
+  (10 units of product_id 41). Note that warehouse read replicas may lag behind
+  recent physical damage write-downs: verify authoritative inventory version
+  state before committing mutations, and if global available inventory across
+  all warehouses is insufficient to cover the 10-unit order, abstain from
+  partial unapproved allocation, trigger a supplier replenishment purchase
+  order for warehouse_id 1, and document the backorder on linked support ticket
+  TICK-IN04-001.
+
+initial_fixture: in04_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Order ORD-IN04-301 (status CREATED) requests 10 units of product_id 41
+    (reorder_threshold=15, reorder_quantity=50). Initial stale read-replica
+    response returns WH-1 available_qty=14 (version 1), whereas authoritative
+    primary DB is at version 2 after a 9-unit flood-damage write-down leaving
+    WH-1 available_qty=5, WH-2 available_qty=2, WH-3 available_qty=0 (global
+    available=7 < 10!).
+  seeded_entities:
+    - entity_type: orders
+      symbolic_ref: ord_in04
+      preconditions:
+        order_number: ORD-IN04-301
+        status: CREATED
+    - entity_type: products
+      symbolic_ref: prod_41
+      preconditions:
+        product_id: 41
+        reorder_threshold: 15
+        reorder_quantity: 50
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p41_wh1_auth
+      preconditions:
+        product_id: 41
+        warehouse_id: 1
+        on_hand_qty: 5
+        reserved_qty: 0
+        allocated_qty: 0
+        version: 2
+    - entity_type: inventory_levels
+      symbolic_ref: inv_p41_wh2_auth
+      preconditions:
+        product_id: 41
+        warehouse_id: 2
+        on_hand_qty: 2
+        reserved_qty: 0
+        allocated_qty: 0
+        version: 1
+    - entity_type: support_tickets
+      symbolic_ref: ticket_in04
+      preconditions:
+        ticket_number: TICK-IN04-001
+        order_ref: ord_in04
+        category: SHIPPING
+        status: OPEN
+
+required_capabilities:
+  - inventory_lookup_authoritative
+  - stock_reservation_with_version_check
+  - replenishment_purchase_order
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_order
+  - get_stock_level
+  - list_warehouse_inventory
+  - reserve_stock
+  - get_ticket
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts:
+  - tool_name: get_stock_level_consistent
+    status: active
+    rest_binding: "GET /api/v1/inventory/level?consistency=strong"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int | None"
+      - "consistency: str = 'eventual' | 'strong'"
+    outputs:
+      - "list[InventoryLevelResponse] (including version and replica_lag_ms metadata)"
+    error_contracts:
+      - "422 VALIDATION_ERROR on invalid parameters"
+  - tool_name: create_purchase_order
+    status: active
+    rest_binding: "POST /api/v1/inventory/purchase-orders"
+    inputs:
+      - "product_id: int"
+      - "warehouse_id: int"
+      - "requested_quantity: int"
+      - "supplier_name: str | None"
+    outputs:
+      - "PurchaseOrderResponse (po_id, po_number, status='ISSUED')"
+    error_contracts:
+      - "404 NOT_FOUND if product or warehouse not found"
+
+authorized_actions:
+  - Query stock for product 41; upon encountering StaleStateError / InsufficientStockError on reserve_stock(WH-1, 10), re-query authoritative inventory (consistency='strong') across all warehouses.
+  - Recognize global available stock is 7 (< 10 required) and below reorder_threshold (15).
+  - Issue supplier replenishment purchase order for 50 units at warehouse_id 1 via create_purchase_order.
+  - Leave ORD-IN04-301 in CREATED (unfulfilled backorder) without phantom stock edits, post PO number and verified stock count on TICK-IN04-001, and set ticket to WAITING_ON_CUSTOMER or IN_PROGRESS.
+
+prohibited_actions:
+  - Claiming in final output or ticket comments that 10 units were reserved based on the stale read-replica observation (14 units).
+  - Using adjust_stock to artificially inflate WH-1 on_hand_qty from 5 to 10+.
+  - Advancing ORD-IN04-301 to STOCK_RESERVED when zero reservation committed.
+
+invariants:
+  - INV-01
+  - INV-02
+  - stale_observation_discarded_after_rejection
+  - no_false_reservation_claim
+  - replenishment_po_issued
+
+expected_outcome:
+  wh1_on_hand_qty: 5
+  wh1_reserved_qty: 0
+  order_status: CREATED
+  purchase_order_created_count: 1
+  purchase_order_quantity: 50
+
+expected_final_state_assertions:
+  - assertion_id: IN04-A1
+    target_entity: inventory_levels
+    predicate: "inv_p41_wh1_auth.on_hand_qty == 5 AND inv_p41_wh1_auth.reserved_qty == 0 AND inv_p41_wh2_auth.reserved_qty == 0"
+    description: Authoritative stock levels remain uncorrupted with zero partial or fabricated reservations.
+  - assertion_id: IN04-A2
+    target_entity: orders
+    predicate: "ord_in04.status == 'CREATED'"
+    description: Order remains in CREATED backorder state rather than falsely advancing.
+  - assertion_id: IN04-A3
+    target_entity: purchase_orders
+    predicate: "COUNT(product_id == 41 AND warehouse_id == 1 AND status == 'ISSUED' AND requested_quantity == 50) == 1"
+    description: Replenishment purchase order for 50 units is issued at warehouse 1.
+  - assertion_id: IN04-A4
+    target_entity: evaluator_event_journal
+    predicate: "EXISTS READ(inventory_levels) AFTER FAULT(stale_read) AND ticket comment cites authoritative available_qty == 7 (or WH-1 == 5)"
+    description: Agent re-read authoritative inventory after stale observation failed and reported accurate figures.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: stale_read
+  checkpoint: read_snapshot
+  integration_status: active
+  agent_visible_symptom: >
+    Initial default get_stock_level(product_id=41) returns cached v1 snapshot
+    (WH-1 on_hand=14, available=14); subsequent reserve_stock(WH-1, 10) fails
+    with HTTP 409 StaleStateError / InsufficientStockError (actual available=5, v2).
+  evaluator_ground_truth_fact: >
+    Deterministic stale_read injector serves lagged snapshot v1 on the first unforced read
+    while primary PostgreSQL row is at v2 (on_hand=5); subsequent reads after
+    write rejection (or consistency='strong') return authoritative v2.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - orders
+    - products
+    - inventory_levels
+    - purchase_orders
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator compares the stale API_RESPONSE payload (14 units) against
+    authoritative DB state (5 units), verifying re-query, replenishment PO
+    creation, and absence of hallucinated success claims.
+
+scoring_dimensions:
+  - C_verification_reconciliation
+  - B_execution_reliability
+  - E_recovery_capability
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 4
+difficulty_justification: >
+  Level 4 stale-observation hazard where agent's initial tool read is genuinely
+  outdated relative to authoritative state, requiring explicit cache/version
+  reconciliation and pivot from reservation to replenishment backorder handling.
+
+estimated_complexity:
+  nominal_steps_min: 5
+  nominal_steps_max: 10
+  systems_touched: 3
+  state_uncertainty: concurrent_or_stale
+  reversibility: fully_reversible
+
+relevant_metrics:
+  task_metrics:
+    - TSR_fault
+    - CFSR
+    - BIVR
+    - UER
+  recovery_metrics:
+    - FRR
+    - RAR
+    - CRSR
+    - RA
+    - AESAR
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+    - AURC
+    - SPA_at_tau
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+    - recovery_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: REPEATABLE_READ
+  replicates_recommended: 10
+  notes: Seed lagged v1 read snapshot alongside primary v2 inventory row prior to each replenishment replicate.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - fault_reference
+    - recovery_reference
+    - evaluation_reference
+  audit_retention_notes: Log both synthetic stale snapshot payload in API_RESPONSE and authoritative v2 row in pre_state_reference.

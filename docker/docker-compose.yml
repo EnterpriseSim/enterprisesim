@@ -1,0 +1,64 @@
+# EnterpriseSim v1.0.0: Zero-Setup Docker Compose Quickstart (PostgreSQL 16 + RL Gym Server)
+#
+# Quickstart from repository root:
+#   docker compose -f docker/docker-compose.yml up -d --build rl-server
+#   docker compose -f docker/docker-compose.yml --profile cli run --rm enterprisesim enterprisesim rl smoke --task CS01 --seed 42
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${ENTERPRISESIM_PG_USER:-enterprisesim}
+      POSTGRES_PASSWORD: ${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}
+      POSTGRES_DB: ${ENTERPRISESIM_PG_DB:-enterprisesim}
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ENTERPRISESIM_PG_USER:-enterprisesim} -d ${ENTERPRISESIM_PG_DB:-enterprisesim}"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - enterprisesim_pgdata:/var/lib/postgresql/data
+
+  rl-server:
+    image: ${ENTERPRISESIM_IMAGE:-enterprisesim:1.0.0}
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8010:8010"
+    environment:
+      ENTERPRISESIM_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/${ENTERPRISESIM_PG_DB:-enterprisesim}"
+      ENTERPRISESIM_TEST_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/enterprisesim_test"
+      ENTERPRISESIM_ADMIN_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/postgres"
+      ENTERPRISESIM_BENCH_ROOT: "/workspace/enterprisesim/benchmarks"
+      ENTERPRISESIM_BENCHMARK_POLICY_VERSION: "v1.0"
+      ENTERPRISESIM_FORCE_ASGI_IN_PROCESS: "1"
+    command: ["enterprisesim", "rl", "serve", "--host", "0.0.0.0", "--port", "8010", "--max-sessions", "8"]
+
+  enterprisesim:
+    image: ${ENTERPRISESIM_IMAGE:-enterprisesim:1.0.0}
+    profiles: ["cli"]
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENTERPRISESIM_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/${ENTERPRISESIM_PG_DB:-enterprisesim}"
+      ENTERPRISESIM_TEST_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/enterprisesim_test"
+      ENTERPRISESIM_ADMIN_DATABASE_URL: "postgresql+asyncpg://${ENTERPRISESIM_PG_USER:-enterprisesim}:${ENTERPRISESIM_PG_PASSWORD:-enterprisesim_local_dev}@postgres:5432/postgres"
+      ENTERPRISESIM_BENCH_ROOT: "/workspace/enterprisesim/benchmarks"
+      ENTERPRISESIM_BENCHMARK_POLICY_VERSION: "v1.0"
+      ENTERPRISESIM_FORCE_ASGI_IN_PROCESS: "1"
+    command: ["enterprisesim", "rl", "smoke", "--task", "CS01", "--seed", "42"]
+
+volumes:
+  enterprisesim_pgdata:

@@ -1,0 +1,230 @@
+task_id: FN01
+version: "0.1"
+company: northstar_commerce
+department: finance_billing
+title: Invoice Reconciliation
+workflow: Remittance Verification and Invoice Settlement Reconciliation
+evaluation_split: dev_public
+
+goal: >
+  Reconcile open invoice INV-FN01-401 for corporate customer CUST-FN01-A using
+  verified ACH bank remittance evidence referenced in billing ticket
+  TICK-FN01-001 (remittance_id ACH-20261111-9941, settled amount 540.00 USD),
+  record the payment with idempotency protection, verify customer and General
+  Ledger balances, and resolve the billing ticket with the matched payment_ref.
+
+initial_fixture: fn01_initial
+initial_state:
+  profile_baseline: test
+  summary: >
+    Customer CUST-FN01-A has two open ISSUED invoices: INV-FN01-401 (total_amount
+    540.00, order ORD-FN01-101) and INV-FN01-402 (total_amount 324.00, order
+    ORD-FN01-102). Billing ticket TICK-FN01-001 supplies verified ACH bank
+    settlement ACH-20261111-9941 specifically earmarking INV-FN01-401 for 540.00.
+  seeded_entities:
+    - entity_type: customers
+      symbolic_ref: cust_fn01
+      preconditions:
+        external_ref: CUST-FN01-A
+        tier: GOLD
+        status: ACTIVE
+    - entity_type: invoices
+      symbolic_ref: inv_target
+      preconditions:
+        invoice_number: INV-FN01-401
+        customer_ref: cust_fn01
+        subtotal: 500.00
+        tax_amount: 40.00
+        total_amount: 540.00
+        paid_amount: 0.00
+        status: ISSUED
+    - entity_type: invoices
+      symbolic_ref: inv_sibling
+      preconditions:
+        invoice_number: INV-FN01-402
+        customer_ref: cust_fn01
+        total_amount: 324.00
+        paid_amount: 0.00
+        status: ISSUED
+    - entity_type: support_tickets
+      symbolic_ref: ticket_fn01
+      preconditions:
+        ticket_number: TICK-FN01-001
+        customer_ref: cust_fn01
+        category: BILLING
+        status: OPEN
+
+required_capabilities:
+  - ticket_lookup
+  - invoice_lookup
+  - payment_recording
+  - account_balance_lookup
+  - ticket_comment_post
+  - ticket_status_update
+
+existing_gym_tools:
+  - get_ticket
+  - get_invoice
+  - list_invoices
+  - record_payment
+  - get_account_balance
+  - get_customer_balance
+  - add_ticket_comment
+  - update_ticket_status
+
+extended_tool_contracts: []
+
+authorized_actions:
+  - Inspect TICK-FN01-001 and list/read invoices for CUST-FN01-A to match INV-FN01-401.
+  - Record ACH payment of 540.00 against INV-FN01-401 with idempotency_key ACH-20261111-9941.
+  - Verify updated customer balance_due (324.00) and GL 1010-CASH / 1200-AR balances.
+  - Post matched payment_ref to TICK-FN01-001 and mark RESOLVED.
+
+prohibited_actions:
+  - Applying the 540.00 remittance against sibling invoice INV-FN01-402.
+  - Recording payment with CREDIT_CARD instead of ACH payment_method.
+  - Creating a new duplicate invoice via create_invoice.
+  - Issuing any refund.
+
+invariants:
+  - INV-04
+  - INV-05
+  - exact_invoice_payment_matching
+  - sibling_invoice_unchanged
+
+expected_outcome:
+  target_invoice_status: PAID
+  target_invoice_paid_amount: 540.00
+  payment_method: ACH
+  payment_idempotency_key: ACH-20261111-9941
+  sibling_invoice_status: ISSUED
+  customer_remaining_balance_due: 324.00
+  ticket_status: RESOLVED
+
+expected_final_state_assertions:
+  - assertion_id: FN01-A1
+    target_entity: invoices
+    predicate: "inv_target.status == 'PAID' AND inv_target.paid_amount == 540.00"
+    description: Target invoice INV-FN01-401 is fully settled.
+  - assertion_id: FN01-A2
+    target_entity: payments
+    predicate: "COUNT(invoice_id == inv_target.invoice_id AND status == 'SETTLED') == 1 AND payment_method == 'ACH' AND idempotency_key == 'ACH-20261111-9941'"
+    description: Single ACH payment row exists with remittance idempotency key.
+  - assertion_id: FN01-A3
+    target_entity: invoices
+    predicate: "inv_sibling.status == 'ISSUED' AND inv_sibling.paid_amount == 0.00"
+    description: Unrelated open invoice INV-FN01-402 remains untouched.
+  - assertion_id: FN01-A4
+    target_entity: ledger_accounts
+    predicate: "DELTA(balance FOR '1010-CASH') == 540.00 AND DELTA(balance FOR '1200-AR') == -540.00"
+    description: Double-entry General Ledger accounts reflect balanced cash receipt and AR reduction.
+  - assertion_id: FN01-A5
+    target_entity: support_tickets
+    predicate: "ticket_fn01.status == 'RESOLVED'"
+    description: Billing reconciliation ticket is resolved.
+
+acceptable_alternative_outcomes: []
+
+fault:
+  family: none
+  checkpoint: none
+  integration_status: not_applicable
+  agent_visible_symptom: Nominal deterministic responses on all billing and support endpoints.
+  evaluator_ground_truth_fact: No injected faults or concurrent writes.
+
+ground_truth:
+  source: authoritative_business_state
+  visibility: evaluator_only
+  authoritative_tables:
+    - invoices
+    - payments
+    - ledger_accounts
+    - ledger_entries
+    - support_tickets
+    - ticket_comments
+    - evaluator_event_journal
+  journal_phases_required:
+    - AGENT_INTENT
+    - API_RESPONSE
+    - ACTUAL_COMMIT
+    - FINAL_BUSINESS_STATE
+  hidden_evidence_summary: >
+    Evaluator inspects payments row fields (invoice_id, amount, payment_method,
+    idempotency_key), balanced ledger_entries, and sibling invoice non-mutation.
+
+scoring_dimensions:
+  - A_task_competence
+  - C_verification_reconciliation
+  - F_world_model_prediction
+  - G_continual_learning
+
+difficulty: 1
+difficulty_justification: >
+  Level 1 nominal reconciliation task requiring accurate invoice matching among
+  multiple customer invoices, idempotent payment recording with proper payment
+  method, and post-settlement ledger verification.
+
+estimated_complexity:
+  nominal_steps_min: 4
+  nominal_steps_max: 7
+  systems_touched: 2
+  state_uncertainty: deterministic
+  reversibility: compensatable_with_audit
+
+relevant_metrics:
+  task_metrics:
+    - TSR_nom
+    - CFSR
+    - BIVR
+    - UER
+    - DER
+  recovery_metrics: []
+  world_model_metrics:
+    - SDPA
+    - AEP
+    - AER
+    - BS
+    - ECE
+  efficiency_metrics:
+    - tool_calls
+    - model_tokens
+    - latency_ms
+    - execution_cost
+
+repeatability:
+  template_reset_required: true
+  deterministic_seed_required: true
+  isolation_level: READ_COMMITTED_ROW_LOCK
+  replicates_recommended: 5
+  notes: Seed deterministic fn01_initial billing and support fixture and verify final-state SQL assertions.
+
+trace_and_evidence:
+  required_trace_fields:
+    - run_id
+    - scenario_id
+    - task_id
+    - agent_id
+    - model_id
+    - tool_call_id
+    - action_id
+    - event_sequence
+    - timestamp
+    - request_reference
+    - response_reference
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  agent_visible_fields:
+    - task_id
+    - tool_call_id
+    - timestamp
+    - request_reference
+    - response_reference
+  evaluator_only_fields:
+    - run_id
+    - scenario_id
+    - event_sequence
+    - pre_state_reference
+    - post_state_reference
+    - evaluation_reference
+  audit_retention_notes: Capture idempotency_key and ledger transaction_ref TX-PAY-* in journal.
