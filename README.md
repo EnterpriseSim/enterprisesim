@@ -7,6 +7,8 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.12%2B-172231?style=flat" alt="Python 3.12+"></a>
   <a href="docker/docker-compose.yml"><img src="https://img.shields.io/badge/postgres-16-336791?style=flat" alt="PostgreSQL 16"></a>
   <a href="src/enterprisesim/rl/env.py"><img src="https://img.shields.io/badge/gymnasium-1.0%2B-D6AF65?style=flat" alt="Gymnasium 1.0+"></a>
+  <a href="https://huggingface.co/datasets/TanmaySah/enterprisesim"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-83%20Tasks-FFD21E?style=flat&labelColor=0C1018" alt="Hugging Face Dataset"></a>
+  <a href="https://huggingface.co/spaces/TanmaySah/enterprisesim-leaderboard"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Space-Leaderboard-FFD21E?style=flat&labelColor=0C1018" alt="Hugging Face Leaderboard"></a>
 </p>
 
 ![EnterpriseSim overview](docs/assets/gifs/enterprisesim-overview.gif)
@@ -18,8 +20,9 @@ EnterpriseSim models a transactional enterprise on PostgreSQL 16 with ambiguous 
 <p>
   <a href="#quick-start">Quick start</a> &middot;
   <a href="#benchmark-results">Benchmark results</a> &middot;
+  <a href="https://huggingface.co/datasets/TanmaySah/enterprisesim">HF Dataset</a> &middot;
+  <a href="https://huggingface.co/spaces/TanmaySah/enterprisesim-leaderboard">HF Leaderboard</a> &middot;
   <a href="#architecture">Architecture</a> &middot;
-  <a href="#technical-demos">Technical demos</a> &middot;
   <a href="AGENTS.md">Agent guide (<code>AGENTS.md</code>)</a> &middot;
   <a href="#citation">Citation</a>
 </p>
