@@ -3,8 +3,8 @@
 **A Transactional Gym and Benchmark for AI Agent Reliability**
 
 <p align="center">
-  <a href="https://arxiv.org/abs/2612.01881"><img src="https://img.shields.io/badge/arXiv-2612.01881-B31B1B?style=flat&labelColor=0C1018" alt="arXiv:2612.01881"></a>
-  <a href="https://www.alphaxiv.org/abs/2612.01881"><img src="https://img.shields.io/badge/alphaXiv-2612.01881-F97316?style=flat&labelColor=0C1018" alt="alphaXiv:2612.01881"></a>
+  <a href="https://arxiv.org/abs/2612.01881"><img src="https://img.shields.io/badge/arXiv-2612.01881-203A5B?style=flat&labelColor=0C1018" alt="arXiv:2612.01881"></a>
+  <a href="https://www.alphaxiv.org/abs/2612.01881"><img src="https://img.shields.io/badge/alphaXiv-2612.01881-D6AF65?style=flat&labelColor=0C1018" alt="alphaXiv:2612.01881"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0C1018?style=flat" alt="License: Apache-2.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.12%2B-172231?style=flat" alt="Python 3.12+"></a>
   <a href="docker/docker-compose.yml"><img src="https://img.shields.io/badge/postgres-16-336791?style=flat" alt="PostgreSQL 16"></a>
