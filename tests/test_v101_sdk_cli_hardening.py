@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
+import threading
 import time
 from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from enterprisesim.benchmark.loader import PILOT_TASK_IDS, resolve_bench_root
 from enterprisesim.cli import app as cli_app
-from enterprisesim.rl.env import EnterpriseSimEnv
+from enterprisesim.rl.client import RemoteEnterpriseSimEnv
+from enterprisesim.rl.env import EnterpriseSimEnv, EnterpriseSimRLEnv
 from enterprisesim.rl.rollout import RolloutCollector
 from enterprisesim.rl.server import RLGymServerConfig, create_rl_gym_app
 from enterprisesim.rl.vec_env import EnterpriseSimVecEnv
@@ -180,6 +184,82 @@ def test_async_client_sync_close_does_not_strand_server_session() -> None:
             await aclient.delete(f"/envs/{resp.json()['session_id']}")
 
     asyncio.run(_run())
+
+
+def test_deferred_self_owned_async_client_allows_sync_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred RemoteEnterpriseSimEnv with self-owned async client must allow sync close()."""
+
+    def _fake_reset(self, *, seed=None, options=None):
+        return (
+            {
+                "task_id": "CS01",
+                "department": "CS",
+                "system_prompt": "",
+                "task_prompt": "",
+                "permitted_tools": [],
+                "turn_index": 0,
+                "max_turns": 10,
+                "last_tool_response": None,
+                "history_summary": "",
+            },
+            {"task_id": "CS01", "seed": seed, "reward_mode": self.reward_mode},
+        )
+
+    monkeypatch.setattr(EnterpriseSimRLEnv, "reset", _fake_reset)
+
+    app = create_rl_gym_app(RLGymServerConfig(max_sessions=1))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 5.0
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started, "Loopback RL Gym server failed to start"
+
+    base_url = f"http://127.0.0.1:{port}"
+
+    async def _run() -> None:
+        env = RemoteEnterpriseSimEnv(
+            task_id="CS01",
+            defer_connect=True,
+            base_url=base_url,
+        )
+        try:
+            obs, info = await env.areset(seed=42)
+            assert obs["task_id"] == "CS01"
+            assert info["seed"] == 42
+            assert env.session_id
+            assert env._owns_async_client is True
+            assert env._async_client is not None
+            assert env._client is None
+
+            env.close()
+            assert env._closed is True
+
+            health = httpx.get(f"{base_url}/health", timeout=5.0)
+            assert health.status_code == 200
+            assert health.json()["active_sessions"] == 0
+
+            resp = httpx.post(f"{base_url}/envs", json={"task_id": "CS01"}, timeout=5.0)
+            assert resp.status_code == 200, resp.text
+            httpx.delete(f"{base_url}/envs/{resp.json()['session_id']}", timeout=5.0)
+        finally:
+            await env.aclose()
+            assert env._async_client is None
+
+    try:
+        asyncio.run(_run())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()
 
 
 def test_benchmark_list_pilot_only_shows_five_pilots() -> None:

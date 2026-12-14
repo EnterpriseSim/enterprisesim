@@ -303,7 +303,12 @@ class RemoteEnterpriseSimEnv(_BaseGymEnv):  # type: ignore[misc]
     def close(self) -> None:
         if self._closed:
             return
-        if self.session_id and self._async_client is not None and self._client is None:
+        if (
+            self.session_id
+            and self._async_client is not None
+            and not self._owns_async_client
+            and self._client is None
+        ):
             raise RuntimeError(
                 "RemoteEnterpriseSimEnv was created with an async_http_client; "
                 "use 'await env.aclose()' instead of sync close()."
@@ -321,6 +326,9 @@ class RemoteEnterpriseSimEnv(_BaseGymEnv):  # type: ignore[misc]
 
     async def aclose(self) -> None:
         if self._closed:
+            if self._owns_async_client and self._async_client is not None:
+                await self._async_client.aclose()
+                self._async_client = None
             return
         self._closed = True
         try:
