@@ -581,6 +581,7 @@ def load_all_task_specs(
     bench_root: str | Path | None = None,
     *,
     suite: str = "v0.8.0",
+    include_protected: bool = True,
 ) -> list[LoadedTaskSpec]:
     """
     Load and validate YAML task specifications in deterministic order for the selected suite:
@@ -590,6 +591,9 @@ def load_all_task_specs(
     - `suite="v1.0.0-new-only"`: 35 new v1.0 `tasks/advanced_v1/*.yaml` specs.
     - `suite="v1.0.0-advanced"`: all 53 advanced specs (`18` v0.9.0 + `35` v1.0.0).
     - `suite="v1.0.0-combined"`: all 83 standard task specs (`30` v0.8.0 + `53` advanced).
+
+    Set `include_protected=False` to skip the separate `protected/` catalog
+    in the split-directory layout. Callers still enforce YAML split metadata.
     """
     root = resolve_bench_root(bench_root)
     schema = load_task_json_schema(root)
@@ -602,7 +606,7 @@ def load_all_task_specs(
             prot_p = root / "protected" / f"{tid}.yaml"
             if pub_p.is_file():
                 loaded.append(load_task_spec(pub_p, bench_root=root, schema=schema))
-            elif prot_p.is_file():
+            elif include_protected and prot_p.is_file():
                 loaded.append(load_task_spec(prot_p, bench_root=root, schema=schema))
         return loaded
     if suite_ids == EXECUTABLE_TASK_IDS:

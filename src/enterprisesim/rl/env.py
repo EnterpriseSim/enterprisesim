@@ -375,7 +375,11 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
         if self.task_id is not None:
             return (self.task_id,)
 
-        all_specs = load_all_task_specs(bench_root=self.bench_root, suite=self.suite)
+        all_specs = load_all_task_specs(
+            bench_root=self.bench_root,
+            suite=self.suite,
+            include_protected=self.allow_eval_split,
+        )
         filtered = [
             s.task_id
             for s in all_specs
