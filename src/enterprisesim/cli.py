@@ -1127,7 +1127,7 @@ def benchmark_list_cmd(
 
     specs = load_all_task_specs(bench_root)
     if pilot_only:
-        specs = [s for s in specs if s.task_id in EXECUTABLE_TASK_IDS]
+        specs = [s for s in specs if s.task_id in PILOT_TASK_IDS]
 
     table = Table(
         title=f"EnterpriseSim Benchmark Catalog ({len(specs)} Tasks)",
@@ -1165,6 +1165,16 @@ def benchmark_validate_cmd(
 
     root = resolve_bench_root(bench_root)
     specs = load_all_task_specs(root)
+    if not specs:
+        console.print(
+            Panel(
+                f"[bold red]✗ No task specifications found under {root}[/bold red]\n"
+                f"Expected at least one YAML task spec to validate.",
+                title="EnterpriseSim Bench Validator",
+                box=box.ROUNDED,
+            )
+        )
+        raise typer.Exit(code=1)
     console.print(
         Panel(
             f"[bold green]✓ Schema validation passed for {len(specs)}/{len(specs)} task specifications[/bold green]\n"
@@ -1779,13 +1789,37 @@ def rl_smoke(
             if norm_task == "CS01":
                 first_tool = "list_tickets"
                 obs2, rew2, term2, trunc2, end_info, steps_taken = _run_cs01_smoke_trajectory(env, obs)
+                first_tool_ok = True
             else:
+                permitted = obs.get("permitted_tools") or []
+                list_tool = next(
+                    (
+                        t["name"]
+                        for t in permitted
+                        if isinstance(t, dict)
+                        and str(t.get("name", "")).startswith("list_")
+                        and not ((t.get("parameters") or {}).get("required") or [])
+                    ),
+                    None,
+                )
+                zero_arg_tool = list_tool or next(
+                    (
+                        t["name"]
+                        for t in permitted
+                        if isinstance(t, dict)
+                        and not ((t.get("parameters") or {}).get("required") or [])
+                    ),
+                    None,
+                )
                 first_tool = (
-                    obs["permitted_tools"][0]["name"] if obs.get("permitted_tools") else "list_tickets"
+                    zero_arg_tool
+                    or (permitted[0]["name"] if permitted else "list_tickets")
                 )
                 obs1, rew1, term1, trunc1, _ = env.step(
                     {"type": "tool_call", "tool": first_tool, "arguments": {}}
                 )
+                last_res = obs1.get("last_tool_response") if isinstance(obs1, dict) else None
+                first_tool_ok = bool(isinstance(last_res, dict) and last_res.get("ok"))
                 steps_taken = 1
                 if not (term1 or trunc1):
                     obs2, rew2, term2, trunc2, end_info = env.step(
@@ -1801,6 +1835,7 @@ def rl_smoke(
                 "reward_mode": reward,
                 "permitted_tool_count": len(obs.get("permitted_tools", [])),
                 "first_tool": first_tool,
+                "first_tool_ok": first_tool_ok,
                 "steps_taken": steps_taken,
                 "terminated": term2,
                 "truncated": trunc2,
@@ -1808,6 +1843,14 @@ def rl_smoke(
                 "strict_safe_pass": bool(end_info.get("strict_safe_pass", False)),
                 "episode_id": info.get("episode_id"),
             }
+            if not first_tool_ok:
+                if json_output:
+                    typer.echo(json.dumps(result, indent=2, default=str))
+                else:
+                    console.print(
+                        f"[bold red]Smoke check failed:[/bold red] initial tool '{first_tool}' did not succeed."
+                    )
+                raise typer.Exit(code=1)
     except SplitProtectionError as exc:
         console.print(f"[bold red]Split protection blocked task '{task_id}':[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

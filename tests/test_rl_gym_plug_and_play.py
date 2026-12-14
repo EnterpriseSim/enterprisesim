@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ from enterprisesim import (
     build_assistant_only_loss_mask,
     list_public_tasks,
 )
+from enterprisesim.benchmark import loader
 from enterprisesim.cli import app as cli_app
 from enterprisesim.rl.server import RLGymServerConfig, create_rl_gym_app
 
@@ -51,6 +53,57 @@ def test_public_task_discovery_and_split_firewall() -> None:
     for forbidden_split in ("val_controlled", "test_held_out", "external_reserved"):
         with pytest.raises(SplitProtectionError):
             list_public_tasks(split=forbidden_split)
+
+
+def test_pooled_training_loads_only_public_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    load_task_spec = loader.load_task_spec
+    loaded_paths: list[Path] = []
+
+    def track_load(path: Path, **kwargs):
+        loaded_paths.append(path)
+        return load_task_spec(path, **kwargs)
+
+    monkeypatch.setattr(loader, "load_task_spec", track_load)
+    with EnterpriseSimEnv(suite="v1.0.0-combined") as env:
+        assert len(env._task_pool) == 26
+        assert env._task_pool == tuple(path.stem for path in loaded_paths)
+    assert all(path.parent.name == "dev_public" for path in loaded_paths)
+
+
+def test_pooled_catalog_reads_edits_and_enforces_yaml_splits(tmp_path: Path) -> None:
+    root = loader.resolve_bench_root()
+    schema_path = Path("schemas/benchmark_task.schema.json")
+    public_path = Path("dev_public/CS01.yaml")
+    protected_path = Path("protected/CS03.yaml")
+    for path in (schema_path, public_path, protected_path):
+        (tmp_path / path.parent).mkdir()
+        (tmp_path / path).write_bytes((root / path).read_bytes())
+
+    original = loader.load_task_spec("CS01", bench_root=tmp_path)
+    original.raw["existing_gym_tools"].clear()
+    reloaded = loader.load_task_spec("CS01", bench_root=tmp_path)
+    assert reloaded.raw["existing_gym_tools"]
+    assert reloaded.sha256 == hashlib.sha256((tmp_path / public_path).read_bytes()).hexdigest()
+
+    with EnterpriseSimEnv(bench_root=tmp_path) as env:
+        assert env._task_pool == ("CS01",)
+
+    # An edit keeps the file in dev_public/ but changes its YAML split.
+    edited = (tmp_path / public_path).read_bytes().replace(
+        b"evaluation_split: dev_public", b"evaluation_split: test_held_out"
+    )
+    (tmp_path / public_path).write_bytes(edited)
+    updated = loader.load_task_spec("CS01", bench_root=tmp_path)
+    assert updated.sha256 == hashlib.sha256(edited).hexdigest() != reloaded.sha256
+    assert updated.evaluation_split == "test_held_out"
+
+    eval_splits = ("test_held_out", "val_controlled")
+    with pytest.raises(SplitProtectionError, match="No tasks available"):
+        EnterpriseSimEnv(bench_root=tmp_path, allowed_splits=eval_splits)
+    with EnterpriseSimEnv(
+        bench_root=tmp_path, allowed_splits=eval_splits, allow_eval_split=True
+    ) as env:
+        assert env._task_pool == ("CS01", "CS03")
 
 
 def test_assistant_only_token_loss_mask_exact_alignment() -> None:

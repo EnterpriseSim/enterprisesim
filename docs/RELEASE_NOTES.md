@@ -23,7 +23,7 @@ EnterpriseSim `v1.0.0` releases our open-source PostgreSQL 16 transactional gym,
 
 ### 2. Sub-100ms PostgreSQL 16 `WAL_LOG` Transactional Gym & Deterministic Replay
 - **33 PostgreSQL 16 tables** (29 business tables + 4 sideband audit tables) spanning 6 enterprise departments (`CS` Customer Support, `FN` Finance & GL, `SO` Sales & Orders, `IN` Inventory & Fulfillment, `IT` IT Operations, `EN` Platform Engineering), exposed symmetrically across **95 MCP tools** (`:8001`) and **101 REST endpoints** (`:8000`).
-- **Sub-100ms isolated episode resets** (`76-89ms` template clone via PostgreSQL 16 `CREATE DATABASE ... TEMPLATE ... STRATEGY WAL_LOG`) with deterministic primary keys.
+- **Sub-100ms isolated database resets** (`76-89ms` PostgreSQL 16 `WAL_LOG` template clone via `CREATE DATABASE ... TEMPLATE ... STRATEGY WAL_LOG`, excluding Python fixture seeding and observation assembly) with deterministic primary keys.
 - **Ambiguous Fault & Contention Engine:** Paired `PRE_COMMIT` and `POST_COMMIT` HTTP `504` timeouts (latency-floored to `45ms` with fixed `172-byte` bodies), `409` optimistic row-version conflicts, scheduled barrier updates, and 4 live unscheduled background bots.
 - **100% Deterministic Replay:** Chronological commit hooks and normalized 27-table `post_state_sha256` digests verify exact state reproduction across all `3,619` benchmark episodes without LLM re-sampling.
 

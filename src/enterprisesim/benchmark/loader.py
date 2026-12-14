@@ -8,6 +8,7 @@ permitted Gym tool whitelists.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -281,9 +282,16 @@ class LoadedTaskSpec:
 
 def resolve_bench_root(explicit_root: str | Path | None = None) -> Path:
     """Locate the `enterprisesim-bench-design` repository root."""
-    candidates: list[Path] = []
     if explicit_root:
-        candidates.append(Path(explicit_root).expanduser().resolve())
+        explicit_cand = Path(explicit_root).expanduser().resolve()
+        if (explicit_cand / "schemas" / "benchmark_task.schema.json").is_file():
+            return explicit_cand
+        raise FileNotFoundError(
+            f"Explicit bench_root '{explicit_cand}' is invalid "
+            "(missing schemas/benchmark_task.schema.json)."
+        )
+
+    candidates: list[Path] = []
     env_root = os.environ.get("ENTERPRISESIM_BENCH_ROOT")
     if env_root:
         candidates.append(Path(env_root).expanduser().resolve())
@@ -318,6 +326,23 @@ def load_task_json_schema(bench_root: str | Path | None = None) -> dict[str, Any
     return json.loads(schema_path.read_text(encoding="utf-8"))
 
 
+_VALIDATOR_CACHE: dict[str, Draft202012Validator] = {}
+
+
+def _get_cached_validator(active_schema: dict[str, Any]) -> Draft202012Validator:
+    schema_key = hashlib.sha256(
+        json.dumps(active_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    cached = _VALIDATOR_CACHE.get(schema_key)
+    if cached is not None:
+        return cached
+    schema_snapshot = deepcopy(active_schema)
+    Draft202012Validator.check_schema(schema_snapshot)
+    validator = Draft202012Validator(schema_snapshot)
+    _VALIDATOR_CACHE[schema_key] = validator
+    return validator
+
+
 def validate_task_dict(
     task_data: Any,
     schema: dict[str, Any] | None = None,
@@ -332,8 +357,7 @@ def validate_task_dict(
             errors=[f"{source_label}: root value is not an object"],
         )
     active_schema = schema or load_task_json_schema(bench_root)
-    Draft202012Validator.check_schema(active_schema)
-    validator = Draft202012Validator(active_schema)
+    validator = _get_cached_validator(active_schema)
     errs = sorted(validator.iter_errors(task_data), key=lambda e: list(e.absolute_path))
     if errs:
         formatted = [
@@ -557,6 +581,7 @@ def load_all_task_specs(
     bench_root: str | Path | None = None,
     *,
     suite: str = "v0.8.0",
+    include_protected: bool = True,
 ) -> list[LoadedTaskSpec]:
     """
     Load and validate YAML task specifications in deterministic order for the selected suite:
@@ -566,6 +591,9 @@ def load_all_task_specs(
     - `suite="v1.0.0-new-only"`: 35 new v1.0 `tasks/advanced_v1/*.yaml` specs.
     - `suite="v1.0.0-advanced"`: all 53 advanced specs (`18` v0.9.0 + `35` v1.0.0).
     - `suite="v1.0.0-combined"`: all 83 standard task specs (`30` v0.8.0 + `53` advanced).
+
+    Set `include_protected=False` to skip the separate `protected/` catalog
+    in the split-directory layout. Callers still enforce YAML split metadata.
     """
     root = resolve_bench_root(bench_root)
     schema = load_task_json_schema(root)
@@ -578,7 +606,7 @@ def load_all_task_specs(
             prot_p = root / "protected" / f"{tid}.yaml"
             if pub_p.is_file():
                 loaded.append(load_task_spec(pub_p, bench_root=root, schema=schema))
-            elif prot_p.is_file():
+            elif include_protected and prot_p.is_file():
                 loaded.append(load_task_spec(prot_p, bench_root=root, schema=schema))
         return loaded
     if suite_ids == EXECUTABLE_TASK_IDS:

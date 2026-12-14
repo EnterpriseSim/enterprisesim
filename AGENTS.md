@@ -1,6 +1,6 @@
 # AGENTS.md - EnterpriseSim Agent & Developer Guide
 
-EnterpriseSim is an open-source, stateful PostgreSQL 16 transactional benchmark and Gymnasium-compatible RL environment modeling Northstar Commerce across 6 enterprise departments (`CS`, `FN`, `SO`, `IN`, `IT`, `EN`), 33 relational tables, 95 MCP tools, and 101 REST endpoints. Episodes reset in under 100 ms via PostgreSQL 16 `WAL_LOG` template cloning and score outcomes directly from committed database rows, monotonic event journals, and 8 declarative SQL invariants (zero LLM-as-a-judge).
+EnterpriseSim is an open-source, stateful PostgreSQL 16 transactional benchmark and Gymnasium-compatible RL environment modeling Northstar Commerce across 6 enterprise departments (`CS`, `FN`, `SO`, `IN`, `IT`, `EN`), 33 relational tables, 95 MCP tools, and 101 REST endpoints. Episode databases reset in under 100 ms via PostgreSQL 16 `WAL_LOG` template cloning (`restore_from_template`, excluding Python fixture seeding and observation assembly) and score outcomes directly from committed database rows, monotonic event journals, and 8 declarative SQL invariants (zero LLM-as-a-judge).
 
 This guide is automatically loaded by OpenAI Codex, Claude Code, Cursor, and Gemini / Antigravity agents working in or evaluating against this repository.
 
@@ -150,7 +150,8 @@ Terminal rewards (`src/enterprisesim/rl/rewards.py`, intermediate step rewards a
          tests/test_server_422_and_benchmark_integrity.py \
          tests/test_public_export_and_packaging.py -q
   ```
-- **Full Test Suite:**
+- **Full In-Process Test Suite** (requires local PostgreSQL 16):
   ```bash
-  pytest
+  pytest --ignore=tests/e2e
   ```
+- **Live-Service E2E Suite (`tests/e2e/`):** Requires a seeded `enterprisesim_test` database plus live REST (`:8000`), MCP (`:8001`), and Evaluator (`:9000`) services started before running `pytest tests/e2e`.

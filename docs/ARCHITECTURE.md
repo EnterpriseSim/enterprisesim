@@ -1,6 +1,6 @@
 # EnterpriseSim Gym & Benchmark Architecture (`v1.0.0`)
 
-> **Scope:** Technical architecture for EnterpriseSim (`v1.0.0`, **Northstar Commerce**), covering the 6-department PostgreSQL 16 schema (`33` tables), dual FastAPI REST & FastMCP parity, operation catalog counts, `<100ms` episode resets, ambient fault-injection & concurrency workers, the 4-phase `EvaluatorEventJournal`, and all **8 system-wide SQL invariants**.
+> **Scope:** Technical architecture for EnterpriseSim (`v1.0.0`, **Northstar Commerce**), covering the 6-department PostgreSQL 16 schema (`33` tables), dual FastAPI REST & FastMCP parity, operation catalog counts, `<100ms` PostgreSQL `WAL_LOG` database clone resets, ambient fault-injection & concurrency workers, the 4-phase `EvaluatorEventJournal`, and all **8 system-wide SQL invariants**.
 
 ---
 
@@ -49,7 +49,7 @@ Every agent-accessible operation in `rest.py` (Port `8000`) and `mcp_tools.py` (
 
 1. **Deterministic Template Seeding (`EpisodeDatabaseManager`):** Builds and compacts an immutable PostgreSQL template database per `(profile, seed)` pair (`42, 101, 202`).
 2. **Parallel Worker Episode Databases:** Each concurrent worker operates on an isolated database `enterprisesim_bench_ep_<worker_id>`.
-3. **`WAL_LOG` Template Clone (`76-89ms` Typical Latency):** Clones the pre-populated template via PostgreSQL 16 `CREATE DATABASE ... TEMPLATE ... STRATEGY WAL_LOG`, guaranteeing zero cross-episode state contamination.
+3. **`WAL_LOG` Template Clone (`76-89ms` Typical DB Clone Latency):** Clones the pre-populated template via PostgreSQL 16 `CREATE DATABASE ... TEMPLATE ... STRATEGY WAL_LOG`, guaranteeing zero cross-episode state contamination. *(This measures `restore_from_template`; full Python SDK `env.reset()` wall time also includes task fixture seeding and observation/schema assembly.)*
 
 ---
 

@@ -28,7 +28,7 @@ class EnterpriseSimVecEnv:
         n_workers: int = 2,
         task_id: str | None = None,
         task_ids: list[str] | tuple[str, ...] | None = None,
-        suite: str = "v1.1.0-combined-95",
+        suite: str = "v1.0.0-combined",
         allowed_splits: tuple[str, ...] = DEFAULT_TRAIN_SPLITS,
         allow_eval_split: bool = False,
         variant_id: str = "default",
