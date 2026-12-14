@@ -166,7 +166,7 @@ Across 7 runtime safety setups on Gemini 3.8 Flash (`n = 112`, Table 6), `B3-Gov
 
 ## Technical demos
 
-- **Post-commit `504` refund trace (`CF02`):** [docs/assets/trace-demo.gif](docs/assets/trace-demo.gif)
+- **Post-commit `504` refund trace (`CF02`, illustrative walkthrough):** [docs/assets/trace-demo.gif](docs/assets/trace-demo.gif) *(for a runnable public CLI smoke check, use `enterprisesim rl smoke --task CS01` or `enterprisesim benchmark run SO01 --agent reference --replay`)*
 - **Concurrent security-patch race (`CF03`, `U_commit = 1` vs `B3-Gov`):** [docs/assets/race-cf03-demo.gif](docs/assets/race-cf03-demo.gif)
 - **Gymnasium `EnterpriseSimEnv` rollout stepper (`CS01`):** [docs/assets/rl-gym-rollout.gif](docs/assets/rl-gym-rollout.gif)
 - **Episode MCP agent session (`MA08` litigation hold escalation):** [docs/assets/mcp-agent-demo.gif](docs/assets/mcp-agent-demo.gif)

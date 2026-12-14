@@ -213,7 +213,11 @@ class RolloutCollector:
             messages.append(_format_assistant_action_message(parsed_act))
 
             obs, _reward, terminated, truncated, info = env.step(raw_act)
-            if not (terminated or truncated):
+            if not (terminated or truncated) or (
+                truncated
+                and parsed_act.get("type") not in ("finish", "escalate")
+                and obs.get("last_tool_response") is not None
+            ):
                 messages.append(_format_tool_observation_message(obs))
 
         summary = env.get_evaluator_summary()
@@ -296,6 +300,12 @@ class RolloutCollector:
                 info_list[idx] = next_info
                 if term or trunc:
                     done[idx] = True
+                    if (
+                        trunc
+                        and actions_batch[idx][-1].get("type") not in ("finish", "escalate")
+                        and next_obs.get("last_tool_response") is not None
+                    ):
+                        messages_batch[idx].append(_format_tool_observation_message(next_obs))
                     summaries[idx] = vec_env.envs[idx].get_evaluator_summary()
                 else:
                     messages_batch[idx].append(_format_tool_observation_message(next_obs))

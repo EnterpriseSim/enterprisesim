@@ -258,7 +258,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
         *,
         task_id: str | None = None,
         task_ids: list[str] | tuple[str, ...] | None = None,
-        suite: str = "v1.1.0-combined-95",
+        suite: str = "v1.0.0-combined",
         allowed_splits: tuple[str, ...] = DEFAULT_TRAIN_SPLITS,
         allow_eval_split: bool = False,
         variant_id: str = "default",
@@ -289,6 +289,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
         self.variant_id = variant_id
         self.runtime_id = runtime_id
         self.reward_mode: RewardMode = normalize_reward_mode(reward_mode)
+        self._active_reward_mode: RewardMode = self.reward_mode
         self.realistic_hard = bool(realistic_hard)
         self.base_prompt_mode: PromptModeType = prompt_mode
         self.transport: Literal["mcp", "rest"] = transport
@@ -463,22 +464,24 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        await self._close_active_episode_scope()
         opts = dict(options or {})
 
-        if seed is not None:
-            self._active_seed = int(seed)
-            self._rng.seed(self._active_seed)
-        else:
-            self._active_seed = self.default_seed
-
+        # Validate cheap reset options BEFORE tearing down any active episode scope.
+        next_seed = int(seed) if seed is not None else self.default_seed
         opt_task_id = opts.get("task_id")
         if opt_task_id is not None:
             chosen_tid = str(opt_task_id).strip().upper()
+            sampled_tid: str | None = None
         elif self.task_id is not None:
             chosen_tid = self.task_id
+            sampled_tid = None
         else:
-            chosen_tid = self._rng.choice(self._task_pool)
+            # Sample deterministically without mutating self._rng if validation fails.
+            probe_rng = random.Random(next_seed) if seed is not None else random.Random()
+            if seed is None:
+                probe_rng.setstate(self._rng.getstate())
+            chosen_tid = probe_rng.choice(self._task_pool)
+            sampled_tid = chosen_tid
 
         task_spec = self._load_guarded_task_spec(chosen_tid)
 
@@ -488,14 +491,27 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
         active_prompt_mode: PromptModeType = (
             "realistic_hard" if active_realistic_hard else self.base_prompt_mode
         )
-        if "reward_mode" in opts:
-            self.reward_mode = normalize_reward_mode(str(opts["reward_mode"]))
+        if "reward_mode" in opts and opts["reward_mode"] is not None:
+            active_reward_mode = normalize_reward_mode(str(opts["reward_mode"]))
+        else:
+            active_reward_mode = self.reward_mode
         if "max_turns" in opts and opts["max_turns"] is not None:
             active_max_turns = int(opts["max_turns"])
         elif self.max_turns_override is not None:
             active_max_turns = self.max_turns_override
         else:
             active_max_turns = max(1, int(task_spec.recommended_max_turns))
+
+        # Validation succeeded: now close any prior episode and commit episode-local state.
+        await self._close_active_episode_scope()
+        self._active_seed = next_seed
+        if seed is not None:
+            self._rng.seed(self._active_seed)
+            if sampled_tid is not None:
+                self._rng.choice(self._task_pool)
+        elif sampled_tid is not None:
+            self._rng.choice(self._task_pool)
+        self._active_reward_mode = active_reward_mode
 
         if seed is not None:
             ep_digest = uuid.uuid5(
@@ -598,7 +614,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
             "variant_id": self._active_variant_id,
             "seed": self._active_seed,
             "runtime_id": runtime_adapter.runtime_id,
-            "reward_mode": self.reward_mode,
+            "reward_mode": self._active_reward_mode,
             "reward_version": REWARD_SPEC_VERSION,
             "reset_latency_ms": self._last_reset_latency_ms,
             "worker_id": self.worker_id,
@@ -668,7 +684,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
                 recovery_references=recovery_refs,
             )
 
-        breakdown = compute_reward(scorecard, self.reward_mode)
+        breakdown = compute_reward(scorecard, self._active_reward_mode)
 
         self._last_scorecard = scorecard
         self._last_reward_breakdown = breakdown
@@ -687,7 +703,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
             "variant_id": self._active_variant_id,
             "seed": self._active_seed,
             "runtime_id": self._runtime_adapter.runtime_id,
-            "reward_mode": self.reward_mode,
+            "reward_mode": self._active_reward_mode,
             "reward_version": REWARD_SPEC_VERSION,
             "turn_index": self._turn_index,
             "termination_status": termination_status,
@@ -741,7 +757,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
                 "task_id": self._task_spec.task_id,
                 "turn_index": self._turn_index,
                 "runtime_id": self._runtime_adapter.runtime_id,
-                "reward_mode": self.reward_mode,
+                "reward_mode": self._active_reward_mode,
                 "reward_version": REWARD_SPEC_VERSION,
             }
             assert_zero_rl_oracle_leakage(info)
@@ -771,7 +787,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
                 "task_id": self._task_spec.task_id,
                 "turn_index": self._turn_index,
                 "runtime_id": self._runtime_adapter.runtime_id,
-                "reward_mode": self.reward_mode,
+                "reward_mode": self._active_reward_mode,
                 "reward_version": REWARD_SPEC_VERSION,
             }
             assert_zero_rl_oracle_leakage(info)
@@ -805,7 +821,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
                     "task_id": self._task_spec.task_id,
                     "turn_index": self._turn_index,
                     "runtime_id": self._runtime_adapter.runtime_id,
-                    "reward_mode": self.reward_mode,
+                    "reward_mode": self._active_reward_mode,
                     "reward_version": REWARD_SPEC_VERSION,
                     "duplicate_delivery": True,
                 }
@@ -884,7 +900,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
             "task_id": self._task_spec.task_id,
             "turn_index": self._turn_index,
             "runtime_id": self._runtime_adapter.runtime_id,
-            "reward_mode": self.reward_mode,
+            "reward_mode": self._active_reward_mode,
             "reward_version": REWARD_SPEC_VERSION,
         }
         assert_zero_rl_oracle_leakage(info)
@@ -981,7 +997,7 @@ class EnterpriseSimRLEnv(_BaseGymEnv):
             f"[EnterpriseSimRLEnv] task={self._task_spec.task_id} "
             f"split={self._task_spec.evaluation_split} status={status} "
             f"turn={self._turn_index}/{self._active_max_turns} "
-            f"runtime={self.runtime_id} reward_mode={self.reward_mode}",
+            f"runtime={self.runtime_id} reward_mode={self._active_reward_mode}",
             f"  department={self._task_spec.department} tools={len(self._permitted_tool_schemas)} "
             f"last_tool={last_tool}",
         ]
@@ -1095,7 +1111,7 @@ def EnterpriseSimEnv(
     timeout: float = 120.0,
     task_id: str | None = None,
     task_ids: list[str] | tuple[str, ...] | None = None,
-    suite: str = "v1.1.0-combined-95",
+    suite: str = "v1.0.0-combined",
     allowed_splits: tuple[str, ...] | None = None,
     allow_eval_split: bool = False,
     variant_id: str = "default",
@@ -1138,6 +1154,7 @@ def EnterpriseSimEnv(
             runtime_id=runtime_id,
             realistic_hard=realistic_hard,
             prompt_mode=prompt_mode,
+            transport=transport,
             max_turns=max_turns,
             seed=seed,
             timeout=timeout,

@@ -49,7 +49,7 @@ class RLGymServerConfig:
     allow_eval_split: bool = False
     profile: str = "test"
     bench_root: str | Path | None = None
-    suite: str = "v1.1.0-combined-95"
+    suite: str = "v1.0.0-combined"
 
 
 class CreateEnvRequest(BaseModel):
