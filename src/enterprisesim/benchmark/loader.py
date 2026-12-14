@@ -8,6 +8,7 @@ permitted Gym tool whitelists.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -335,8 +336,9 @@ def _get_cached_validator(active_schema: dict[str, Any]) -> Draft202012Validator
     cached = _VALIDATOR_CACHE.get(schema_key)
     if cached is not None:
         return cached
-    Draft202012Validator.check_schema(active_schema)
-    validator = Draft202012Validator(active_schema)
+    schema_snapshot = deepcopy(active_schema)
+    Draft202012Validator.check_schema(schema_snapshot)
+    validator = Draft202012Validator(schema_snapshot)
     _VALIDATOR_CACHE[schema_key] = validator
     return validator
 

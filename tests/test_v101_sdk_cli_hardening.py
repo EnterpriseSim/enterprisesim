@@ -15,7 +15,7 @@ import uvicorn
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from enterprisesim.benchmark.loader import PILOT_TASK_IDS, resolve_bench_root
+from enterprisesim.benchmark.loader import PILOT_TASK_IDS, resolve_bench_root, validate_task_dict
 from enterprisesim.cli import app as cli_app
 from enterprisesim.rl.client import RemoteEnterpriseSimEnv
 from enterprisesim.rl.env import EnterpriseSimEnv, EnterpriseSimRLEnv
@@ -93,6 +93,16 @@ def test_pooled_env_construction_uses_cached_schema_validator() -> None:
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     env1.close()
     assert elapsed_ms < 1200.0, f"Pooled EnterpriseSimEnv() took {elapsed_ms:.1f}ms"
+
+
+def test_cached_validator_isolated_from_caller_schema_mutation() -> None:
+    task = {"x": "text"}
+    schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    validate_task_dict(task, schema=schema)
+
+    schema["properties"]["x"]["type"] = "integer"
+    original_schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    validate_task_dict(task, schema=original_schema)
 
 
 def test_rejected_reset_preserves_active_episode() -> None:
