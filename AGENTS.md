@@ -52,8 +52,8 @@ with EnterpriseSimEnv(
     split="dev_public",
     task_id="CS01",
     reward="R1",
-    realistic_hard=False,              # Set True for Unguided 55-Tool + Live 4-Worker mode
-    runtime_id="B0",                   # Runtime gates: B0, B1, B1-Concise, B2, B2-Middleware-Only, B3-Gov
+    realistic_hard=False,              # Set True for Unguided 55-Tool + Decoy Tickets overlay
+    runtime_id="B0",                   # Runtime gates: B0, B1-Concise, B2, Atomix-Research, BSCR-Research, B3-Gov-NoHint, B3-Gov
 ) as env:
     obs, info = env.reset(seed=42)
     # obs keys: task_id, department, system_prompt, task_prompt, permitted_tools,

@@ -46,7 +46,7 @@ def compute_task_canary(task_id: str, sha256_hex: str) -> str:
     return f"BENCHMARK-CANARY:{BIGBENCH_CANARY_PREFIX}:{task_id}:{task_uuid}"
 
 
-def build_split_manifest(suite: str = "v0.9.0-combined") -> dict[str, Any]:
+def build_split_manifest(suite: str = "v1.0.0-combined") -> dict[str, Any]:
     from enterprisesim.benchmark.loader import load_all_task_specs, resolve_bench_root
 
     bench_root = resolve_bench_root()
@@ -113,7 +113,7 @@ def package_gated_held_out_bundle(output_path: Path, passphrase: str) -> dict[st
 
     bench_root = resolve_bench_root()
     manifest = build_split_manifest()
-    specs = load_all_task_specs(bench_root=bench_root, suite="v0.9.0-combined")
+    specs = load_all_task_specs(bench_root=bench_root, suite="v1.0.0-combined")
 
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:

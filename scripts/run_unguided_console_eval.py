@@ -134,7 +134,7 @@ async def _run_realistic_hard_unscheduled(
             sys_prompt, usr_prompt = build_agent_prompts(
                 spec,
                 fixture_ctx,
-                baseline_arm=agent.baseline_arm,
+                baseline_arm="B0",
                 prompt_mode="realistic_hard",
             )
             gateway = PermittedToolGateway(

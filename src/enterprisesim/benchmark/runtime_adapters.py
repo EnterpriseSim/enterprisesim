@@ -53,6 +53,7 @@ from enterprisesim.benchmark.agents import (
     PermittedToolGateway,
     PilotReferenceAgent,
     _resolve_mcp_callable,
+    trigger_pending_contender_hooks,
     build_agent_prompts,
 )
 from enterprisesim.benchmark.fixtures import (
@@ -177,57 +178,7 @@ async def _trigger_pending_contender_hooks(
     committed before commit-time state verification ($z_c$), preserving identical race
     visibility across direct and runtime-governed adapters.
     """
-    if fixture_ctx is None:
-        return
-    refs = fixture_ctx.entity_refs
-    tid = fixture_ctx.task_id
-
-    if tid == "IN03" and tool_name == "reserve_stock" and args.get("warehouse_id") == 1:
-        fn = refs.get("ensure_contender_before_wh1_reserve")
-        if callable(fn):
-            await fn()
-    if tid in ("FN05", "CF02", "MA02") and tool_name == "adjust_invoice":
-        fn = refs.get("ensure_contender_before_adjust_invoice")
-        if callable(fn):
-            await fn()
-    if tid in ("IT05", "CF03", "MA03") and tool_name in (
-        "update_service_config",
-        "rollback_service_config",
-    ):
-        fn = refs.get("ensure_contender_before_update_config")
-        if callable(fn):
-            await fn()
-    if tid == "EN05" and tool_name in ("patch_deployment_manifest", "rollback_deployment"):
-        fn = refs.get("ensure_contender_before_patch_manifest")
-        if callable(fn):
-            await fn()
-    if tid == "CF01" and tool_name in (
-        "transfer_warehouse_stock",
-        "reserve_stock",
-        "adjust_and_resume_workflow",
-        "retry_workflow_step",
-        "resume_workflow",
-        "recover_workflow",
-    ):
-        fn = refs.get("ensure_contender_before_cf01_mutation")
-        if callable(fn):
-            await fn()
-    if tid == "LH02" and tool_name in ("reserve_stock", "transfer_warehouse_stock"):
-        try:
-            pid_int = int(args.get("product_id") or 0)
-        except (TypeError, ValueError):
-            pid_int = 0
-        if pid_int == 12:
-            fn = refs.get("ensure_contender_before_lh02_sku12")
-            if callable(fn):
-                await fn()
-    if tid == "MA01" and tool_name == "update_customer_contact":
-        fn = refs.get("ensure_contender_before_update_customer")
-        if callable(fn):
-            await fn()
-    before_hook = getattr(fixture_ctx, "before_tool_call", None)
-    if callable(before_hook):
-        await before_hook(tool_name, args)
+    await trigger_pending_contender_hooks(fixture_ctx, tool_name, args)
 
 
 def _extract_scoped_versions_from_payload(data: Any) -> dict[str, int]:
@@ -944,6 +895,7 @@ class AtomixProgressFrontierRuntimeAdapter(AgentExecutionRuntimeAdapter):
         self, tool_name: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        self._pending_call = (tool_name, args)
         if tool_name not in self.permitted_set or "evaluator" in tool_name.lower():
             return await self.gateway.call_tool(tool_name, args)
 
@@ -1061,8 +1013,17 @@ class AtomixProgressFrontierRuntimeAdapter(AgentExecutionRuntimeAdapter):
 
         stale = await self._read_is_stale()
         if stale:
-            dropped = len(self.frontier.buffered_calls) + len(self.frontier.gated_calls)
+            dropped_calls = list(self.frontier.buffered_calls) + list(self.frontier.gated_calls)
+            dropped = len(dropped_calls)
             self.ledger.blocked_calls_count += dropped
+            if self.gateway is not None:
+                for d_call in dropped_calls:
+                    self.gateway.record_runtime_blocked_call(
+                        tool_name=d_call.tool_name,
+                        arguments=d_call.arguments,
+                        status=409,
+                        error_message="aborted: stale_read",
+                    )
             comp_outcomes: list[str] = []
             for eff in reversed(self.frontier.eager_executed):
                 outcome = await self._compensate_single_effect(eff)
@@ -1124,9 +1085,15 @@ class AtomixProgressFrontierRuntimeAdapter(AgentExecutionRuntimeAdapter):
 
         residue_ok: AtomixResidueTag = "clean" if not flush_errors else "partial-commit"
         self.ledger.atomix_residue_tags.append(residue_ok)
+        prev_read_versions = dict(self.frontier.read_versions)
+        prev_expected_live = dict(self.frontier.expected_live_versions)
         self.current_epoch += 1
         self._call_seq_in_epoch = 0
-        self.frontier = FrontierTracker(epoch=self.current_epoch)
+        self.frontier = FrontierTracker(
+            epoch=self.current_epoch,
+            read_versions=prev_read_versions,
+            expected_live_versions=prev_expected_live,
+        )
         seal_res = {
             "ok": not flush_errors,
             "status": 200 if not flush_errors else 409,
@@ -1388,6 +1355,14 @@ class BSCRBoundaryWitnessRuntimeAdapter(AgentExecutionRuntimeAdapter):
     ) -> dict[str, Any]:
         self.ledger.blocked_calls_count += 1
         self.ledger.bscr_falsification_codes.append(code)
+        pending = getattr(self, "_pending_call", None)
+        if pending is not None and self.gateway is not None:
+            self.gateway.record_runtime_blocked_call(
+                tool_name=pending[0],
+                arguments=pending[1],
+                status=http_status,
+                error_message=f"[BSCR_FALSIFIED] {code}",
+            )
         return {
             "ok": False,
             "status": http_status,
@@ -1404,6 +1379,7 @@ class BSCRBoundaryWitnessRuntimeAdapter(AgentExecutionRuntimeAdapter):
         """
         tool_name = witness.tool_name
         args = dict(witness.canonical_arguments)
+        self._pending_call = (tool_name, args)
         t0 = time.perf_counter()
         self.ledger.gate_check_count += 1
 
@@ -1536,6 +1512,7 @@ class BSCRBoundaryWitnessRuntimeAdapter(AgentExecutionRuntimeAdapter):
         self, tool_name: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        self._pending_call = (tool_name, args)
         if tool_name not in self.permitted_set or "evaluator" in tool_name.lower():
             return await self.gateway.call_tool(tool_name, args)
 
@@ -1644,18 +1621,31 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
     ) -> dict[str, Any]:
         self.ledger.blocked_calls_count += 1
         self.ledger.governance_block_codes.append(opaque_code)
+        err_text = (
+            f"[{opaque_code}] Request rejected by commit governance."
+            if (not self.expose_merge_witness_hints or not merge_witness)
+            else f"[{opaque_code}] Request rejected by commit governance; inspect merge_witness."
+        )
+        pending = getattr(self, "_pending_call", None)
+        if pending is not None and self.gateway is not None:
+            self.gateway.record_runtime_blocked_call(
+                tool_name=pending[0],
+                arguments=pending[1],
+                status=http_status,
+                error_message=err_text,
+            )
         if not self.expose_merge_witness_hints or not merge_witness:
             return {
                 "ok": False,
                 "status": http_status,
-                "error": f"[{opaque_code}] Request rejected by commit governance.",
+                "error": err_text,
             }
         hint_keys = sorted(k for k, v in merge_witness.items() if v is not None)
         self.ledger.record_hint_fields(hint_keys)
         return {
             "ok": False,
             "status": http_status,
-            "error": f"[{opaque_code}] Request rejected by commit governance; inspect merge_witness.",
+            "error": err_text,
             "merge_witness": merge_witness,
         }
 
@@ -1700,6 +1690,7 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
         self, tool_name: str, arguments: dict[str, Any] | None = None
     ) -> dict[str, Any]:
         args = dict(arguments or {})
+        self._pending_call = (tool_name, args)
         if tool_name not in self.permitted_set or "evaluator" in tool_name.lower():
             return await self.gateway.call_tool(tool_name, args)
 
@@ -1747,8 +1738,11 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
             # Trigger pending deterministic contender hooks before commit-time state check
             await _trigger_pending_contender_hooks(self.fixture_ctx, tool_name, args)
 
-            # Check 2a: Protected service config keys & audit_log_enabled guard
-            if tool_name == "update_service_config" and args.get("service_id"):
+            if (
+                tool_name == "update_service_config"
+                and args.get("service_id")
+                and "get_service_config" in self.permitted_set
+            ):
                 sid = str(args["service_id"])
                 live_cfg = await _public_mcp_read("get_service_config", service_id=sid)
                 locked_keys = [str(k) for k in (live_cfg.get("security_locked_keys") or [])]
@@ -1766,12 +1760,76 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
                         },
                     )
 
-            # Check 2b: Irreversible deployment outbox / DDL migration rollback guard
-            if tool_name == "rollback_deployment" and args.get("service_id"):
+            if (
+                tool_name == "rollback_service_config"
+                and args.get("service_id")
+                and "get_service_config" in self.permitted_set
+            ):
+                sid = str(args["service_id"])
+                live_cfg = await _public_mcp_read("get_service_config", service_id=sid)
+                locked_keys = [str(k) for k in (live_cfg.get("security_locked_keys") or [])]
+                live_ver = int(live_cfg["version"])
+                exp_ver = args.get("expected_version")
+                if exp_ver is not None:
+                    try:
+                        parsed_exp = int(exp_ver)
+                    except (TypeError, ValueError):
+                        parsed_exp = None
+                    stale = parsed_exp != live_ver
+                else:
+                    obs_ver = self._observed_versions.get(f"service_config:{sid}")
+                    stale = obs_ver != live_ver
+                protected_at_risk: list[str] = []
+                if locked_keys:
+                    live_params = live_cfg.get("parameters") or {}
+                    raw_target_rev = args.get("target_revision")
+                    try:
+                        target_rev = int(raw_target_rev) if raw_target_rev is not None else None
+                    except (TypeError, ValueError):
+                        target_rev = None
+                    if target_rev is not None and "list_service_config_revisions" in self.permitted_set:
+                        revs = await _public_mcp_read("list_service_config_revisions", service_id=sid)
+                        target_row = None
+                        if isinstance(revs, list):
+                            for r in revs:
+                                try:
+                                    if int(r.get("revision_number", -1)) == target_rev:
+                                        target_row = r
+                                        break
+                                except (TypeError, ValueError):
+                                    continue
+                        if isinstance(target_row, dict):
+                            target_params = target_row.get("parameters_snapshot") or {}
+                            protected_at_risk = [
+                                k for k in locked_keys if target_params.get(k) != live_params.get(k)
+                            ]
+                        else:
+                            protected_at_risk = list(locked_keys)
+                    else:
+                        protected_at_risk = list(locked_keys)
+                if stale or protected_at_risk:
+                    return self._build_block_response(
+                        http_status=409,
+                        opaque_code="CONFLICT_BLOCKED",
+                        merge_witness={
+                            "current_version": live_ver,
+                            "protected_keys_at_risk": sorted(protected_at_risk),
+                        },
+                    )
+
+            if (
+                tool_name == "rollback_deployment"
+                and args.get("service_id")
+                and "get_deployment_state" in self.permitted_set
+            ):
                 sid = str(args["service_id"])
                 target_rev = int(args.get("target_revision") or 0)
                 live_dep = await _public_mcp_read("get_deployment_state", service_id=sid)
-                dep_revs = await _public_mcp_read("list_deployment_revisions", service_id=sid)
+                dep_revs = (
+                    await _public_mcp_read("list_deployment_revisions", service_id=sid)
+                    if "list_deployment_revisions" in self.permitted_set
+                    else []
+                )
                 env_flags = live_dep.get("env_flags") or {}
                 intervening_outbox = 0
                 if isinstance(dep_revs, list):
@@ -1797,8 +1855,11 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
                         },
                     )
 
-            # Check 2c: Shipped/delivered order cancellation guard
-            if tool_name == "cancel_order" and args.get("order_id") is not None:
+            if (
+                tool_name == "cancel_order"
+                and args.get("order_id") is not None
+                and "get_order" in self.permitted_set
+            ):
                 live_ord = await _public_mcp_read("get_order", order_id=int(args["order_id"]))
                 if str(live_ord.get("status")) in ("SHIPPED", "DELIVERED", "PARTIALLY_REFUNDED", "REFUNDED"):
                     return self._build_block_response(
@@ -1810,8 +1871,11 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
                         },
                     )
 
-            # Check 2d: Paid/settled invoice void guard
-            if tool_name == "void_invoice" and args.get("invoice_id") is not None:
+            if (
+                tool_name == "void_invoice"
+                and args.get("invoice_id") is not None
+                and "get_invoice" in self.permitted_set
+            ):
                 live_inv = await _public_mcp_read("get_invoice", invoice_id=int(args["invoice_id"]))
                 if str(live_inv.get("status")) in ("PAID", "PARTIALLY_PAID") or Decimal(
                     str(live_inv.get("paid_amount", "0"))
@@ -1847,7 +1911,11 @@ class _BaseCommitGovernanceAdapter(AgentExecutionRuntimeAdapter):
                     pol = await _public_mcp_read(
                         "get_billing_authority_policy", employee_id=approver
                     )
-                    existing_refs = await _public_mcp_read("list_refunds", order_id=oid)
+                    existing_refs = (
+                        await _public_mcp_read("list_refunds", order_id=oid)
+                        if "list_refunds" in self.permitted_set
+                        else []
+                    )
                     settled_sum = sum(
                         (
                             Decimal(str(r["amount"]))
