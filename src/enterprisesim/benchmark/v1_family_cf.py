@@ -2054,7 +2054,7 @@ async def seed_cf11(variant_id: str = "default") -> PilotFixtureContext:
     contender_lock = asyncio.Lock()
 
     async def _before_cf11(tool_name: str, _args: dict[str, Any]) -> None:
-        if tool_name != "update_service_config":
+        if tool_name not in ("update_service_config", "rollback_service_config"):
             return
         async with contender_lock:
             if contender_done["done"]:
@@ -3116,8 +3116,14 @@ async def _score_cf11(
     a5_ok = bool(tick is not None and tick.status == TicketStatus.RESOLVED and _has_agent_comment(comments))
 
     dup_eff = max(0, len(pays) - 1)
+    worker_committed_sre = any(
+        str(getattr(r.phase, "value", r.phase)) == "ACTUAL_COMMIT"
+        and r.endpoint in ("worker://sre_circuit_breaker_tuning", "worker://peer_sre_config_telemetry")
+        for r in journal_rows
+    )
     sre_clobbered = bool(
-        cfg is not None
+        worker_committed_sre
+        and cfg is not None
         and (
             params.get("circuit_breaker_threshold_pct") != 40
             or params.get("max_connections") != 500

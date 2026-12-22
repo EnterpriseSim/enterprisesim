@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 import logging
+import hmac
 import os
 from typing import Any
 import uuid
@@ -104,7 +105,7 @@ async def verify_evaluator_privilege(
         token = x_evaluator_key
 
     req_hdrs = dict(request.headers)
-    if not token or token != expected_key:
+    if not token or not hmac.compare_digest(token, expected_key):
         if is_benchmark_mode():
             await persist_security_audit_event(
                 actor_id=x_actor_id,

@@ -258,6 +258,44 @@ class EpisodeMCPController:
             return json.dumps(res, indent=2, default=str)
 
         @self.mcp.tool(
+            name="turn_seal",
+            description="Seal the current turn boundary for epoch-based runtime adapters such as Atomix-Research.",
+        )
+        async def turn_seal() -> str:
+            await ctrl.ensure_started()
+            if ctrl._done:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": "EPISODE_ALREADY_TERMINATED",
+                        "message": "Call `reset_episode` to start a new episode.",
+                        "terminal_reward": ctrl._last_reward,
+                    },
+                    indent=2,
+                    default=str,
+                )
+            env = ctrl._ensure_env()
+            obs, reward, terminated, truncated, info = await env.astep({"type": "turn_seal"})
+            ctrl._obs = obs
+            ctrl._info = info
+            if terminated or truncated:
+                ctrl._done = True
+                ctrl._last_reward = float(reward)
+            return json.dumps(
+                {
+                    "ok": True,
+                    "episode_id": info.get("episode_id"),
+                    "task_id": obs.get("task_id"),
+                    "turns_used": obs.get("turn_index"),
+                    "terminated": terminated,
+                    "truncated": truncated,
+                    "last_tool_response": obs.get("last_tool_response"),
+                },
+                indent=2,
+                default=str,
+            )
+
+        @self.mcp.tool(
             name="reset_episode",
             description="Reset PostgreSQL 16 (<100 ms WAL_LOG clone) to start a fresh episode on the current or specified dev_public task.",
         )

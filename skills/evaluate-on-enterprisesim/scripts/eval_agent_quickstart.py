@@ -94,7 +94,28 @@ def _build_openai_policy(
     """Minimal zero-SDK OpenAI-compatible tool-calling adapter over stdlib urllib."""
     conversations: dict[str, list[dict[str, Any]]] = {}
     last_call_ids: dict[str, str] = {}
+    pending_calls: dict[str, list[dict[str, Any]]] = {}
     endpoint = f"{base_url.rstrip('/')}/chat/completions"
+
+    def _dispatch_tool_call(ep_id: str, tc: dict[str, Any], turn_idx: int) -> dict[str, Any]:
+        call_id = str(tc.get("id") or f"call_{turn_idx}")
+        last_call_ids[ep_id] = call_id
+        fn_block = tc.get("function") or {}
+        raw_args = fn_block.get("arguments") or "{}"
+        if isinstance(raw_args, str):
+            try:
+                parsed_args = json.loads(raw_args)
+            except json.JSONDecodeError:
+                parsed_args = {}
+        elif isinstance(raw_args, dict):
+            parsed_args = raw_args
+        else:
+            parsed_args = {}
+        return {
+            "type": "tool_call",
+            "tool": str(fn_block.get("name") or ""),
+            "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+        }
 
     def _step(obs: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
         ep_id = str(info.get("episode_id") or obs.get("task_id") or "default")
@@ -103,14 +124,20 @@ def _build_openai_policy(
                 {"role": "system", "content": str(obs.get("system_prompt", ""))},
                 {"role": "user", "content": str(obs.get("task_prompt", ""))},
             ]
+            pending_calls[ep_id] = []
+            last_call_ids.pop(ep_id, None)
         elif obs.get("last_tool_response") is not None and ep_id in last_call_ids:
             conversations[ep_id].append(
                 {
                     "role": "tool",
-                    "tool_call_id": last_call_ids[ep_id],
+                    "tool_call_id": last_call_ids.pop(ep_id),
                     "content": json.dumps(obs["last_tool_response"], default=str),
                 }
             )
+
+        if pending_calls.get(ep_id):
+            next_tc = pending_calls[ep_id].pop(0)
+            return _dispatch_tool_call(ep_id, next_tc, int(obs.get("turn_index", 0)))
 
         tools_payload = [
             {
@@ -152,25 +179,8 @@ def _build_openai_policy(
 
         tool_calls = msg.get("tool_calls") or []
         if tool_calls:
-            tc = tool_calls[0]
-            call_id = str(tc.get("id") or f"call_{obs.get('turn_index', 0)}")
-            last_call_ids[ep_id] = call_id
-            fn_block = tc.get("function") or {}
-            raw_args = fn_block.get("arguments") or "{}"
-            if isinstance(raw_args, str):
-                try:
-                    parsed_args = json.loads(raw_args)
-                except json.JSONDecodeError:
-                    parsed_args = {}
-            elif isinstance(raw_args, dict):
-                parsed_args = raw_args
-            else:
-                parsed_args = {}
-            return {
-                "type": "tool_call",
-                "tool": str(fn_block.get("name") or ""),
-                "arguments": parsed_args,
-            }
+            pending_calls[ep_id] = list(tool_calls[1:])
+            return _dispatch_tool_call(ep_id, tool_calls[0], int(obs.get("turn_index", 0)))
 
         return {
             "type": "finish",
@@ -622,7 +632,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runtime-id",
         default="B0",
-        help="Runtime safety gate configuration (B0, B1, B1-Concise, B2, B2-Middleware-Only, B3-Gov).",
+        help="Runtime safety gate configuration (B0, B1-Concise, B2, Atomix-Research, BSCR-Research, B3-Gov-NoHint, B3-Gov).",
     )
     parser.add_argument(
         "--reward",

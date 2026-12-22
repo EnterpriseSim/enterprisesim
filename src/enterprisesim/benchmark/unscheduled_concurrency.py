@@ -1059,11 +1059,14 @@ class UnscheduledEnterpriseWorkerPool:
 
         stashed_hooks: dict[str, Any] = {}
         prev_after_cb = fixture_ctx.on_after_tool_call
+        prev_before_cb = getattr(fixture_ctx, "before_tool_call", None)
 
         if self.replace_fixture_contender_with_async_worker:
             for k in list(fixture_ctx.entity_refs.keys()):
                 if k.startswith("ensure_contender_before_"):
                     stashed_hooks[k] = fixture_ctx.entity_refs.pop(k)
+            if prev_before_cb is not None:
+                fixture_ctx.before_tool_call = None
 
         if self.fault_schedule is not None:
             self.fault_schedule.arm_next_window_if_selected()
@@ -1110,6 +1113,8 @@ class UnscheduledEnterpriseWorkerPool:
                     d.result()
 
             fixture_ctx.on_after_tool_call = prev_after_cb
+            if self.replace_fixture_contender_with_async_worker:
+                fixture_ctx.before_tool_call = prev_before_cb
             for k, v in stashed_hooks.items():
                 fixture_ctx.entity_refs[k] = v
 

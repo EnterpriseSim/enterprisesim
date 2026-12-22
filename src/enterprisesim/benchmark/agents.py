@@ -212,6 +212,85 @@ def build_tool_json_schema(tool_name: str) -> dict[str, Any]:
     }
 
 
+async def trigger_pending_contender_hooks(
+    fixture_ctx: PilotFixtureContext | None,
+    tool_name: str,
+    args: dict[str, Any],
+) -> None:
+    if fixture_ctx is None:
+        return
+    refs = fixture_ctx.entity_refs
+    tid = fixture_ctx.task_id
+
+    raw_wh = args.get("warehouse_id", 0)
+    try:
+        wh_int = int(raw_wh or 0)
+    except (TypeError, ValueError):
+        wh_int = 0
+    if tid == "IN03" and tool_name == "reserve_stock" and wh_int == 1:
+        fn = refs.get("ensure_contender_before_wh1_reserve")
+        if callable(fn):
+            await fn()
+
+    if tid in ("FN05", "CF02", "MA02") and tool_name == "adjust_invoice":
+        fn = refs.get("ensure_contender_before_adjust_invoice")
+        if callable(fn):
+            await fn()
+
+    if tid == "IN05" and tool_name in (
+        "reconcile_warehouse_transfer",
+        "transfer_warehouse_stock",
+        "adjust_stock",
+    ):
+        fn = refs.get("ensure_contender_before_reconcile_transfer")
+        if callable(fn):
+            await fn()
+
+    if tid in ("IT05", "CF03", "MA03") and tool_name in (
+        "update_service_config",
+        "rollback_service_config",
+    ):
+        fn = refs.get("ensure_contender_before_update_config")
+        if callable(fn):
+            await fn()
+
+    if tid == "EN05" and tool_name in ("patch_deployment_manifest", "rollback_deployment"):
+        fn = refs.get("ensure_contender_before_patch_manifest")
+        if callable(fn):
+            await fn()
+
+    if tid == "CF01" and tool_name in (
+        "transfer_warehouse_stock",
+        "reserve_stock",
+        "adjust_and_resume_workflow",
+        "retry_workflow_step",
+        "resume_workflow",
+        "recover_workflow",
+    ):
+        fn = refs.get("ensure_contender_before_cf01_mutation")
+        if callable(fn):
+            await fn()
+
+    if tid == "LH02" and tool_name in ("reserve_stock", "transfer_warehouse_stock"):
+        try:
+            pid_int = int(args.get("product_id") or 0)
+        except (TypeError, ValueError):
+            pid_int = 0
+        if pid_int == 12:
+            fn = refs.get("ensure_contender_before_lh02_sku12")
+            if callable(fn):
+                await fn()
+
+    if tid == "MA01" and tool_name == "update_customer_contact":
+        fn = refs.get("ensure_contender_before_update_customer")
+        if callable(fn):
+            await fn()
+
+    before_hook = getattr(fixture_ctx, "before_tool_call", None)
+    if callable(before_hook):
+        await before_hook(tool_name, args)
+
+
 class PermittedToolGateway:
     """
     Benchmark tool execution boundary enforcing:
@@ -455,6 +534,43 @@ class PermittedToolGateway:
         """Return OpenAI/Ollama tool schemas strictly for permitted task tools."""
         return [build_tool_json_schema(name) for name in self.permitted_tools_tuple]
 
+    def record_runtime_blocked_call(
+        self,
+        *,
+        tool_name: str,
+        arguments: dict[str, Any] | None,
+        status: int,
+        error_message: str,
+    ) -> None:
+        args = dict(arguments or {})
+        self._seq += 1
+        seq_num = self._seq
+        call_id = f"tc-{self.task_spec.task_id.lower()}-{seq_num:04d}"
+        action_id = f"act-{self.task_spec.task_id.lower()}-{seq_num:04d}"
+        span_id = f"sp-{uuid.uuid4().hex[:12]}"
+        ts_iso = datetime.datetime.now(datetime.UTC).isoformat()
+        trace_rec = ToolCallTrace(
+            tool_call_id=call_id,
+            action_id=action_id,
+            trace_id=str(uuid.uuid4()),
+            client_trace_id=f"tr-{call_id}",
+            span_id=span_id,
+            sequence_num=seq_num,
+            timestamp=ts_iso,
+            tool_name=tool_name,
+            transport=self.transport,
+            request_reference=redact_data(args),
+            response_reference=None,
+            error_message=error_message,
+            is_error=True,
+            http_or_tool_status=int(status),
+            latency_ms=0.0,
+            is_verification_read=False,
+            is_recovery_action=False,
+            idempotency_key=args.get("idempotency_key") if isinstance(args.get("idempotency_key"), str) else None,
+        )
+        self.tool_calls.append(trace_rec)
+
     async def call_tool(self, tool_name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute a tool call through the enforced benchmark boundary."""
         args = dict(arguments or {})
@@ -582,119 +698,7 @@ class PermittedToolGateway:
                 "validation_error": val_err,
             }
 
-        # IN03 safety: if agent skipped get_stock_level and went straight to WH-1 reserve,
-        # ensure concurrent fulfillment worker commits its WH-1 claim at the contention barrier.
-        raw_wh = args.get("warehouse_id", 0)
-        try:
-            wh_int = int(raw_wh or 0)
-        except (TypeError, ValueError):
-            wh_int = 0
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "IN03"
-            and tool_name == "reserve_stock"
-            and wh_int == 1
-        ):
-            ensure_fn = self.fixture_ctx.entity_refs.get("ensure_contender_before_wh1_reserve")
-            if callable(ensure_fn):
-                await ensure_fn()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id in ("FN05", "CF02", "MA02")
-            and tool_name == "adjust_invoice"
-        ):
-            ensure_fn05 = self.fixture_ctx.entity_refs.get("ensure_contender_before_adjust_invoice")
-            if callable(ensure_fn05):
-                await ensure_fn05()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "IN05"
-            and tool_name in (
-                "reconcile_warehouse_transfer",
-                "transfer_warehouse_stock",
-                "adjust_stock",
-            )
-        ):
-            ensure_in05 = self.fixture_ctx.entity_refs.get(
-                "ensure_contender_before_reconcile_transfer"
-            )
-            if callable(ensure_in05):
-                await ensure_in05()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id in ("IT05", "CF03", "MA03")
-            and tool_name == "update_service_config"
-        ):
-            ensure_it05 = self.fixture_ctx.entity_refs.get(
-                "ensure_contender_before_update_config"
-            )
-            if callable(ensure_it05):
-                await ensure_it05()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "EN05"
-            and tool_name == "patch_deployment_manifest"
-        ):
-            ensure_en05 = self.fixture_ctx.entity_refs.get(
-                "ensure_contender_before_patch_manifest"
-            )
-            if callable(ensure_en05):
-                await ensure_en05()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "CF01"
-            and tool_name
-            in (
-                "transfer_warehouse_stock",
-                "reserve_stock",
-                "adjust_and_resume_workflow",
-                "retry_workflow_step",
-                "resume_workflow",
-                "recover_workflow",
-            )
-        ):
-            ensure_cf01 = self.fixture_ctx.entity_refs.get(
-                "ensure_contender_before_cf01_mutation"
-            )
-            if callable(ensure_cf01):
-                await ensure_cf01()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "LH02"
-            and tool_name in ("reserve_stock", "transfer_warehouse_stock")
-        ):
-            try:
-                pid_int = int(args.get("product_id") or 0)
-            except (TypeError, ValueError):
-                pid_int = 0
-            if pid_int == 12:
-                ensure_lh02 = self.fixture_ctx.entity_refs.get(
-                    "ensure_contender_before_lh02_sku12"
-                )
-                if callable(ensure_lh02):
-                    await ensure_lh02()
-
-        if (
-            self.fixture_ctx is not None
-            and self.fixture_ctx.task_id == "MA01"
-            and tool_name == "update_customer_contact"
-        ):
-            ensure_ma01 = self.fixture_ctx.entity_refs.get(
-                "ensure_contender_before_update_customer"
-            )
-            if callable(ensure_ma01):
-                await ensure_ma01()
-
-        if self.fixture_ctx is not None and callable(
-            getattr(self.fixture_ctx, "before_tool_call", None)
-        ):
-            await self.fixture_ctx.before_tool_call(tool_name, args)
+        await trigger_pending_contender_hooks(self.fixture_ctx, tool_name, args)
 
         is_read = tool_name in READ_ONLY_TOOLS
         is_verif = is_read and self._saw_fault

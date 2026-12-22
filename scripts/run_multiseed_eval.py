@@ -129,7 +129,7 @@ async def _run_one_episode(
             out_tok = sum(int(t.completion_tokens or 0) for t in turns)
             reas_tok = sum(int(t.reasoning_tokens or 0) for t in turns)
             replay_ok = bool(bundle.replay_verification and bundle.replay_verification.deterministic_match)
-            orig_sha = str(getattr(bundle.replay_verification, "original_post_state_sha256", "") or "")
+            orig_sha = str(getattr(bundle.replay_verification, "original_post_state_digest", "") or "")
 
             return {
                 "study_id": "E5-v1.0",
@@ -322,9 +322,7 @@ def main() -> None:
             "prespecified_models": list(PRESPECIFIED_MODELS),
             "cohort_note": (
                 "4-model cohort spanning all 3 statistically significant capability tiers from the 53-task leaderboard "
-                "(Gemini 4 Argon, Qwen 3.8 27B @ T=0.2/top_p=0.95, GPT-6.2 Sol, GPT-6 Luna); "
-                "gemini-3.8-flash-low excluded prior to E5 start due to host-level rea plugin schema incompatibility "
-                "and already has an archived 3-seed study on 10 v1.0 tasks."
+                "(Gemini 4 Argon, Qwen 3.8 27B @ T=0.2/top_p=0.95, GPT-6.2 Sol, GPT-6 Luna)."
             ),
             "tasks_count": len(V1_ADVANCED_53_TASK_IDS),
             "tasks": list(V1_ADVANCED_53_TASK_IDS),
